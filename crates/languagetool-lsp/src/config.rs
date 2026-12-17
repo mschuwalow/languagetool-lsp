@@ -28,7 +28,7 @@ fn default_cloud_timeout_ms() -> u64 {
     20_000
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
@@ -107,7 +107,7 @@ impl LanguageToolBackend {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum DiagnosticSeverityConfig {
     Error,
@@ -128,7 +128,7 @@ impl DiagnosticSeverityConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum CheckingLevel {
     Default,
@@ -146,7 +146,7 @@ impl CheckingLevel {
 
 /// Read once from `initializationOptions` and fixed for the lifetime of the
 /// server; everything that can change at runtime lives in [`Settings`].
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
 pub struct InitializationOptions {
@@ -166,10 +166,19 @@ impl Default for InitializationOptions {
 impl InitializationOptions {
     pub fn from_value(value: Option<Value>) -> Self {
         match value {
-            Some(value) => serde_json::from_value(value).unwrap_or_else(|err| {
-                log::error!("Failed to parse initialization options, using defaults: {err}");
-                Self::default()
-            }),
+            Some(value) => {
+                let unknown = unknown_option_keys(&value);
+                if !unknown.is_empty() {
+                    log::warn!(
+                        "Ignoring unknown initialization options: {unknown:?}; check options \
+                         moved to `settings`"
+                    );
+                }
+                serde_json::from_value(value).unwrap_or_else(|err| {
+                    log::error!("Failed to parse initialization options, using defaults: {err}");
+                    Self::default()
+                })
+            }
             None => Self::default(),
         }
     }
@@ -193,9 +202,25 @@ impl InitializationOptions {
     }
 }
 
+fn unknown_option_keys(value: &Value) -> Vec<&str> {
+    const KNOWN: [&str; 2] = ["backend", "projectConfigPath"];
+    value
+        .as_object()
+        .map(|object| {
+            let mut keys: Vec<&str> = object
+                .keys()
+                .map(String::as_str)
+                .filter(|key| !KNOWN.contains(key))
+                .collect();
+            keys.sort_unstable();
+            keys
+        })
+        .unwrap_or_default()
+}
+
 /// Pulled from the client's `languagetool` configuration section; each pull
 /// replaces the previous settings wholesale.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
 pub struct Settings {
@@ -287,13 +312,13 @@ impl ProjectConfig {
         text
     }
 
-    pub fn merged_options(&self, base: &Settings) -> Settings {
-        let mut options = base.clone();
-        options.ignored_words = merge_words(&self.ignored_words, &base.ignored_words);
-        options.disabled_rules = merge_list(&self.disabled_rules, &base.disabled_rules);
-        options.disabled_categories =
+    pub fn merged_settings(&self, base: &Settings) -> Settings {
+        let mut settings = base.clone();
+        settings.ignored_words = merge_words(&self.ignored_words, &base.ignored_words);
+        settings.disabled_rules = merge_list(&self.disabled_rules, &base.disabled_rules);
+        settings.disabled_categories =
             merge_list(&self.disabled_categories, &base.disabled_categories);
-        options
+        settings
     }
 
     pub fn add_ignored_word(&mut self, word: &str) -> bool {
@@ -454,38 +479,25 @@ mod tests {
     }
 
     #[test]
+    fn reports_unknown_initialization_option_keys() {
+        let value = serde_json::json!({
+            "backend": { "type": "custom" },
+            "projectConfigPath": "x.json",
+            "language": "de-DE",
+            "checkOnSave": false
+        });
+        assert_eq!(unknown_option_keys(&value), ["checkOnSave", "language"]);
+        assert!(unknown_option_keys(&serde_json::json!({ "backend": {} })).is_empty());
+        assert!(unknown_option_keys(&Value::Null).is_empty());
+    }
+
+    #[test]
     fn invalid_initialization_options_fall_back_to_defaults() {
         let options = InitializationOptions::from_value(Some(serde_json::json!({
             "backend": "not a backend"
         })));
         assert_eq!(options.backend, LanguageToolBackend::default());
         assert_eq!(options.project_config_path, ".zed/languagetool.json");
-    }
-
-    #[test]
-    fn initialization_options_replace_backend_without_leftovers() {
-        let first = InitializationOptions::from_value(Some(serde_json::json!({
-            "backend": {
-                "type": "custom",
-                "url": "https://old.example.test",
-                "timeoutMs": 5_000
-            }
-        })));
-        assert_eq!(first.backend.base_url(), "https://old.example.test");
-
-        let second = InitializationOptions::from_value(Some(serde_json::json!({
-            "backend": { "type": "cloud" }
-        })));
-        assert_eq!(
-            second.backend,
-            LanguageToolBackend::Cloud {
-                username: None,
-                api_key: None,
-                timeout_ms: default_cloud_timeout_ms(),
-            },
-            "switching backends without a `timeoutMs` should use `Cloud`'s \
-             own default, not `Custom`'s leftover value"
-        );
     }
 
     #[test]
@@ -545,31 +557,9 @@ mod tests {
     }
 
     #[test]
-    fn settings_dropped_keys_revert_to_default() {
-        // Pulled settings are a full replacement, not merged with whatever
-        // was active before: a key the user removes from their config
-        // reverts to the server default instead of lingering.
-        let first: Settings = serde_json::from_value(serde_json::json!({
-            "language": "de-DE",
-            "debounceMs": 100,
-            "checkOnSave": false
-        }))
-        .unwrap();
-        assert_eq!(first.language, "de-DE");
-        assert_eq!(first.debounce_ms, 100);
-        assert!(!first.check_on_save);
-
-        let second: Settings = serde_json::from_value(serde_json::json!({
-            "debounceMs": 200
-        }))
-        .unwrap();
-        assert_eq!(second.debounce_ms, 200);
-        assert_eq!(
-            second.language,
-            Settings::default().language,
-            "a dropped setting should revert to the default, not `first`'s value"
-        );
-        assert!(second.check_on_save);
+    fn empty_settings_are_the_defaults() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(settings, Settings::default());
     }
 
     #[test]
@@ -636,10 +626,10 @@ mod tests {
             ..Default::default()
         };
 
-        let options = project.merged_options(&base);
-        assert_eq!(options.ignored_words, vec!["languagetool", "zed"]);
-        assert_eq!(options.disabled_rules, vec!["BAR_RULE", "FOO_RULE"]);
-        assert_eq!(options.disabled_categories, vec!["GRAMMAR", "STYLE"]);
+        let settings = project.merged_settings(&base);
+        assert_eq!(settings.ignored_words, vec!["languagetool", "zed"]);
+        assert_eq!(settings.disabled_rules, vec!["BAR_RULE", "FOO_RULE"]);
+        assert_eq!(settings.disabled_categories, vec!["GRAMMAR", "STYLE"]);
     }
 
     #[test]

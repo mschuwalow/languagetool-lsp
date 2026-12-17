@@ -41,6 +41,15 @@ default. Clients without `workspace/configuration` support can instead push
 `{ "languagetool": { ... } }` in `didChangeConfiguration`. Keys that are not
 settings are ignored, so `backend` and `projectConfigPath` have no effect here.
 
+Checks wait for the first valid settings (`null` counts, as the defaults).
+Until then every failure (the request times out, fails or returns no value, or
+the settings are invalid) is shown as an error and keeps checks paused; they
+resume with the first valid settings, and a configuration change triggers
+another pull. Once valid settings have been received, a later failure is shown
+as an error too and the previous settings stay in effect. Clients that can only
+push settings start on the defaults immediately; invalid settings pushed later
+are shown as an error and ignored.
+
 | Setting | Default |
 | --- | --- |
 | `language` | `"en-US"` |
@@ -63,6 +72,12 @@ settings are ignored, so `backend` and `projectConfigPath` have no effect here.
 The project config file holds `ignored_words`, `disabled_rules` and
 `disabled_categories`. Its entries are merged into the matching settings. The
 code actions "Ignore word", "Disable rule" and "Disable category" write to it.
+
+### Migrating
+
+Check options in `initialization_options` (such as `language` or
+`checkOnSave`) are no longer read and the server logs a warning for them. Move
+them to `settings`.
 
 ### Zed
 

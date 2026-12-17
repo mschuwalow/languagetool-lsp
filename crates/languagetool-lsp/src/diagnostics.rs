@@ -49,14 +49,14 @@ pub struct CheckedBlock {
 pub fn make_lsp_diagnostic_for_range(
     range: Range,
     item: &LanguageToolMatch,
-    options: &Settings,
+    settings: &Settings,
 ) -> Diagnostic {
     let rule_id = item.rule.as_ref().map(|rule| rule.id.as_str());
     Diagnostic {
         range,
-        severity: Some(severity_for(item, options)),
+        severity: Some(severity_for(item, settings)),
         code: rule_id.map(|rule_id| NumberOrString::String(rule_id.to_string())),
-        code_description: rule_id.and_then(|rule_id| code_description(rule_id, &options.language)),
+        code_description: rule_id.and_then(|rule_id| code_description(rule_id, &settings.language)),
         source: Some(SOURCE.to_string()),
         message: item.message.clone(),
         related_information: None,
@@ -68,7 +68,7 @@ pub fn make_lsp_diagnostic_for_range(
 pub fn diagnostic_data_for_text(
     matched_text: String,
     item: &LanguageToolMatch,
-    options: &Settings,
+    settings: &Settings,
     document_version: i32,
 ) -> DiagnosticData {
     let rule = item.rule.as_deref();
@@ -76,7 +76,7 @@ pub fn diagnostic_data_for_text(
     let replacements = item
         .replacements
         .iter()
-        .take(options.max_replacements)
+        .take(settings.max_replacements)
         .filter_map(|replacement| replacement.value.clone())
         .collect::<Vec<_>>();
     DiagnosticData {
@@ -96,14 +96,14 @@ pub fn match_utf16_range(item: &LanguageToolMatch) -> Option<Utf16Range> {
     ))
 }
 
-pub fn severity_for(item: &LanguageToolMatch, options: &Settings) -> DiagnosticSeverity {
-    let default_severity = options.default_diagnostic_severity.as_lsp();
+pub fn severity_for(item: &LanguageToolMatch, settings: &Settings) -> DiagnosticSeverity {
+    let default_severity = settings.default_diagnostic_severity.as_lsp();
 
     let Some(category_id) = item.rule.as_ref().and_then(|r| r.category.id.clone()) else {
         return default_severity;
     };
 
-    options
+    settings
         .diagnostic_severity_overrides
         .get(&category_id)
         .map(|s| s.as_lsp())
@@ -162,9 +162,9 @@ mod tests {
 
     #[test]
     fn maps_grammar_to_hint() {
-        let options = Settings::default();
+        let settings = Settings::default();
         assert_eq!(
-            severity_for(&lt_match("THIS_NNS", "GRAMMAR"), &options),
+            severity_for(&lt_match("THIS_NNS", "GRAMMAR"), &settings),
             DiagnosticSeverity::HINT
         );
     }

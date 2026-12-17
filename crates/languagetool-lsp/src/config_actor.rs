@@ -9,7 +9,6 @@ type ProjectConfigUpdate = Box<dyn FnOnce(&mut ProjectConfig) -> bool + Send>;
 
 enum ConfigEvent {
     ApplySettings(Box<Settings>),
-    MarkSettingsReady,
     UpdateProjectConfig(ProjectConfigUpdate, oneshot::Sender<Result<(), String>>),
 }
 
@@ -19,12 +18,6 @@ pub struct ConfigActorHandle(mpsc::UnboundedSender<ConfigEvent>);
 impl ConfigActorHandle {
     pub fn apply_settings(&self, settings: Settings) {
         let _ = self.0.send(ConfigEvent::ApplySettings(Box::new(settings)));
-    }
-
-    /// For when the client had no (valid) settings to give: keeps the
-    /// current ones but lets checks start.
-    pub fn mark_settings_ready(&self) {
-        let _ = self.0.send(ConfigEvent::MarkSettingsReady);
     }
 
     pub async fn update_project_config(
@@ -44,15 +37,11 @@ impl ConfigActorHandle {
 pub async fn spawn(
     root: Option<PathBuf>,
     init_options: &InitializationOptions,
-    settings_ready: bool,
+    wait_for_settings: bool,
 ) -> (ConfigActorHandle, watch::Receiver<Arc<RuntimeConfig>>) {
     let project_config_path = init_options.resolved_project_config_path(root.as_deref());
     let project_config = load_project_config(project_config_path.as_deref()).await;
-    let runtime_config = Arc::new(RuntimeConfig::new(
-        Settings::default(),
-        project_config,
-        settings_ready,
-    ));
+    let runtime_config = Arc::new(RuntimeConfig::new(project_config, !wait_for_settings));
 
     let watcher_events = project_config_watcher::spawn(project_config_path.clone());
 
@@ -80,10 +69,13 @@ impl ConfigActor {
 
     fn apply_settings(&self, settings: Settings) {
         let current = self.current();
-        if current.settings == settings {
+        if current.client_settings == settings {
             self.mark_settings_ready();
             return;
         }
+        // `with_new_settings` sets ready in the same send on purpose: two
+        // sends would let document actors run deferred checks with the old
+        // settings in between.
         let _ = self
             .config_tx
             .send(Arc::new(current.with_new_settings(settings)));
@@ -150,7 +142,6 @@ async fn run(
                 let Some(event) = event else { break };
                 match event {
                     ConfigEvent::ApplySettings(settings) => actor.apply_settings(*settings),
-                    ConfigEvent::MarkSettingsReady => actor.mark_settings_ready(),
                     ConfigEvent::UpdateProjectConfig(update, reply) => {
                         let _ = reply.send(actor.update_project_config(update).await);
                     }

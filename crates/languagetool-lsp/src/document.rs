@@ -153,11 +153,11 @@ impl Document {
         }
     }
 
-    pub(crate) fn prepare_check(&mut self, options_version: u64) -> PreparedCheck {
+    pub(crate) fn prepare_check(&mut self, settings_version: u64) -> PreparedCheck {
         let Some(document) = self.supported_mut() else {
             return PreparedCheck::Clear;
         };
-        document.prepare_check(options_version)
+        document.prepare_check(settings_version)
     }
 
     pub(crate) fn complete_check(&mut self, checked_blocks: Vec<CheckedBlock>) -> Vec<Diagnostic> {
@@ -250,7 +250,7 @@ impl SupportedDocument {
         true
     }
 
-    fn prepare_check(&mut self, options_version: u64) -> PreparedCheck {
+    fn prepare_check(&mut self, settings_version: u64) -> PreparedCheck {
         let check_blocks = self.mask.check_blocks(&self.text);
         if check_blocks.is_empty() {
             log::debug!(
@@ -263,7 +263,7 @@ impl SupportedDocument {
         }
 
         self.diagnostics_cache
-            .reset_if_options_changed(options_version);
+            .reset_if_settings_changed(settings_version);
         let blocks: Vec<CheckBlock> = self
             .diagnostics_cache
             .retain_current_and_collect_uncached(check_blocks, |block| &block.byte_range)

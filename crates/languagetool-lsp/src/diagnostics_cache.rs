@@ -6,7 +6,7 @@ use tower_lsp_server::ls_types::{Diagnostic, Range};
 #[derive(Debug, Default, Clone)]
 pub struct DiagnosticsCache {
     blocks: BTreeMap<(usize, usize), CheckedBlock>,
-    options_version: u64,
+    settings_version: u64,
 }
 
 impl DiagnosticsCache {
@@ -14,10 +14,10 @@ impl DiagnosticsCache {
         self.blocks.clear();
     }
 
-    pub fn reset_if_options_changed(&mut self, options_version: u64) {
-        if self.options_version != options_version {
+    pub fn reset_if_settings_changed(&mut self, settings_version: u64) {
+        if self.settings_version != settings_version {
             self.clear();
-            self.options_version = options_version;
+            self.settings_version = settings_version;
         }
     }
 
@@ -267,12 +267,12 @@ mod tests {
     }
 
     #[test]
-    fn changed_options_clear_cache() {
+    fn changed_settings_clear_cache() {
         let mut cache = DiagnosticsCache::default();
-        cache.reset_if_options_changed(1);
+        cache.reset_if_settings_changed(1);
         cache.store_checked_block(block(0, 4));
 
-        cache.reset_if_options_changed(2);
+        cache.reset_if_settings_changed(2);
 
         assert!(!cache.contains_block(&ByteRange::new(0, 4)));
     }

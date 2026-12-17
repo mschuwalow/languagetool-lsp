@@ -15,8 +15,9 @@ const COMMAND_DISABLE_CATEGORY: &str = "languagetool.disableCategoryInWorkspace"
 
 /// How long to wait for the client to answer a request of ours (the
 /// settings pull, the registration for configuration changes) before
-/// carrying on without it, so a client that never answers can't stall
-/// checking. The registration and the first pull run in sequence, so the
+/// giving up on it. A settings pull that fails keeps checks paused until
+/// the next one succeeds, so this only bounds how long the user waits for
+/// the error. The registration and the first pull run in sequence, so the
 /// first settings can arrive up to twice this late.
 const CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 

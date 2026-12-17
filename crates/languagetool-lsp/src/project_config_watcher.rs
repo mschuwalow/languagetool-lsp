@@ -19,6 +19,13 @@ pub fn spawn(path: Option<PathBuf>) -> UnboundedReceiver<ProjectConfigChanged> {
 }
 
 async fn run(path: Option<PathBuf>, changed: UnboundedSender<ProjectConfigChanged>) {
+    let Some(path) = path else {
+        // Keep the channel open so the receiver doesn't see the watcher
+        // as gone; there's just nothing to watch.
+        changed.closed().await;
+        return;
+    };
+
     let (fs_tx, mut fs_events) = unbounded_channel::<DebounceEventResult>();
     let mut debouncer = match new_debouncer(DEBOUNCE, move |result| {
         // Runs on a thread owned by `notify`, not the tokio runtime; just
@@ -39,7 +46,7 @@ async fn run(path: Option<PathBuf>, changed: UnboundedSender<ProjectConfigChange
     };
 
     let mut watched_dir: Option<PathBuf> = None;
-    let dir = resolved_target_dir(path.as_deref()).await;
+    let dir = nearest_existing_ancestor(&path).await;
     rearm(&mut debouncer, &mut watched_dir, dir).await;
 
     loop {
@@ -50,7 +57,7 @@ async fn run(path: Option<PathBuf>, changed: UnboundedSender<ProjectConfigChange
                     Some(Ok(_events)) => {
                         let _ = changed.send(ProjectConfigChanged);
 
-                        let dir = resolved_target_dir(path.as_deref()).await;
+                        let dir = nearest_existing_ancestor(&path).await;
                         rearm(&mut debouncer, &mut watched_dir, dir).await;
                     }
                     Some(Err(err)) => {
@@ -66,16 +73,12 @@ async fn run(path: Option<PathBuf>, changed: UnboundedSender<ProjectConfigChange
     }
 }
 
-async fn resolved_target_dir(path: Option<&Path>) -> Option<PathBuf> {
-    Some(nearest_existing_ancestor(path?).await)
-}
-
 async fn rearm(
     debouncer: &mut Debouncer<RecommendedWatcher>,
     watched_dir: &mut Option<PathBuf>,
-    target_dir: Option<PathBuf>,
+    target_dir: PathBuf,
 ) {
-    if watched_dir.as_ref() == target_dir.as_ref() {
+    if watched_dir.as_ref() == Some(&target_dir) {
         return;
     }
 
@@ -88,9 +91,6 @@ async fn rearm(
         );
     }
 
-    let Some(target_dir) = target_dir else {
-        return;
-    };
     match debouncer
         .watcher()
         .watch(&target_dir, RecursiveMode::NonRecursive)

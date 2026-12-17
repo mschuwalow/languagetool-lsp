@@ -39,8 +39,8 @@ pub struct LanguageServerBackend {
     configuration_support: ConfigurationSupport,
     config: watch::Receiver<Arc<RuntimeConfig>>,
     config_actor: ConfigActorHandle,
-    settings: Arc<SettingsRefresher>,
-    settings_task: OnceLock<AbortOnDrop>,
+    settings_refresher: Arc<SettingsRefresher>,
+    settings_refresher_task: OnceLock<AbortOnDrop>,
     documents: Mutex<HashMap<String, DocumentActorHandle>>,
 }
 
@@ -53,9 +53,9 @@ impl LanguageServerBackend {
         client_request_timeout: Duration,
     ) -> Self {
         let (config_actor, config) =
-            config_actor::spawn(root, &init_options, !configuration_support.pull).await;
+            config_actor::spawn(root, &init_options, configuration_support.pull).await;
         let language_tool = Arc::new(LanguageToolClient::new(&init_options.backend));
-        let settings = Arc::new(SettingsRefresher {
+        let settings_refresher = Arc::new(SettingsRefresher {
             client: client.clone(),
             config_actor: config_actor.clone(),
             timeout: client_request_timeout,
@@ -68,8 +68,8 @@ impl LanguageServerBackend {
             configuration_support,
             config,
             config_actor,
-            settings,
-            settings_task: OnceLock::new(),
+            settings_refresher,
+            settings_refresher_task: OnceLock::new(),
             documents: Mutex::new(HashMap::new()),
         }
     }
@@ -95,13 +95,16 @@ impl LanguageServerBackend {
         // Requests to the client are awaited on their own task so this
         // handler never waits on the client's reply.
         let mut started = false;
-        self.settings_task.get_or_init(|| {
+        self.settings_refresher_task.get_or_init(|| {
             started = true;
-            let settings = Arc::clone(&self.settings);
-            AbortOnDrop(tokio::spawn(async move { settings.run(support).await }))
+            let settings_refresher = Arc::clone(&self.settings_refresher);
+            AbortOnDrop(tokio::spawn(async move {
+                settings_refresher.run(support).await
+            }))
         });
         if !started {
-            let message = "Ignoring repeated `initialized`; the settings task is already running";
+            let message =
+                "Ignoring repeated `initialized`; the settings refresher is already running";
             log::warn!("{message}");
             self.client.log_message(MessageType::WARNING, message).await;
         }
@@ -109,13 +112,19 @@ impl LanguageServerBackend {
 
     pub async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
         if self.configuration_support.pull {
-            self.settings.changed.notify_one();
+            self.settings_refresher.changed.notify_one();
             return;
         }
 
-        match params.settings.get(SETTINGS_SECTION) {
+        let section = match params.settings {
+            Value::Object(mut map) => map.remove(SETTINGS_SECTION),
+            _ => None,
+        };
+        match section {
             Some(settings) if !settings.is_null() => {
-                self.settings.apply(settings.clone(), Update::Later).await;
+                self.settings_refresher
+                    .apply(settings, SettingsState::Accepted)
+                    .await;
             }
             _ => log::debug!("Ignoring configuration change without `{SETTINGS_SECTION}` settings"),
         }
@@ -270,11 +279,20 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Whether settings are the first ones the server gets or a later update.
-#[derive(Clone, Copy)]
-enum Update {
-    Initial,
-    Later,
+/// Whether the client has given a valid settings value yet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsState {
+    /// Checks are paused: every failure keeps them that way.
+    Pending,
+    /// Failures keep the previous settings.
+    Accepted,
+}
+
+/// Why the client's settings couldn't be used.
+enum Failure {
+    /// The client gave no answer: it timed out, errored or had none.
+    Unavailable(String),
+    Invalid(String),
 }
 
 /// Fetches settings from the client and hands them to the config actor.
@@ -298,74 +316,115 @@ impl SettingsRefresher {
         if !support.pull {
             return;
         }
-        self.pull(Update::Initial).await;
+        let mut state = self.pull(SettingsState::Pending).await;
         loop {
             self.changed.notified().await;
-            self.pull(Update::Later).await;
+            state = self.pull(state).await;
         }
     }
 
-    async fn pull(&self, update: Update) {
+    async fn pull(&self, state: SettingsState) -> SettingsState {
         let items = vec![ConfigurationItem {
             scope_uri: None,
             section: Some(SETTINGS_SECTION.to_string()),
         }];
         match tokio::time::timeout(self.timeout, self.client.configuration(items)).await {
             Ok(Ok(values)) => match values.into_iter().next() {
-                Some(settings) => self.apply(settings, update).await,
+                Some(settings) => self.apply(settings, state).await,
                 None => {
-                    self.keep_previous(
-                        "the client returned no configuration for it".to_string(),
-                        update,
-                    )
-                    .await
+                    let reason = "the client returned no settings".to_string();
+                    self.report_failure(Failure::Unavailable(reason), state)
+                        .await;
+                    state
                 }
             },
             Ok(Err(err)) => {
-                self.keep_previous(format!("fetching it from the client failed: {err}"), update)
-                    .await
+                let reason = format!("the request failed: {err}");
+                self.report_failure(Failure::Unavailable(reason), state)
+                    .await;
+                state
             }
             Err(_) => {
-                self.keep_previous(
-                    format!("the client didn't answer within {:?}", self.timeout),
-                    update,
-                )
-                .await
+                let reason = format!("the client didn't answer within {:?}", self.timeout);
+                self.report_failure(Failure::Unavailable(reason), state)
+                    .await;
+                state
             }
         }
     }
 
     /// `null` is how clients say "nothing configured", which is a full
     /// answer like any other and so resets to the defaults.
-    async fn apply(&self, settings: Value, update: Update) {
+    async fn apply(&self, settings: Value, state: SettingsState) -> SettingsState {
         if settings.is_null() {
             self.config_actor.apply_settings(Settings::default());
-            return;
+            return SettingsState::Accepted;
         }
 
         match serde_json::from_value::<Settings>(settings) {
             Ok(settings) => {
-                log::info!("LanguageTool configuration changed; reloading settings");
+                log::debug!("LanguageTool configuration changed; reloading settings");
                 self.config_actor.apply_settings(settings);
+                SettingsState::Accepted
             }
             Err(err) => {
-                self.keep_previous(format!("it is invalid: {err}"), update)
+                self.report_failure(Failure::Invalid(err.to_string()), state)
                     .await;
+                state
             }
         }
     }
 
-    async fn keep_previous(&self, reason: String, update: Update) {
-        let previous = match update {
-            Update::Initial => " (the defaults, until the next configuration change)",
-            Update::Later => "",
+    /// Every failure is shown to the user. Until the first valid settings
+    /// arrive checks stay paused, so if the client never answers they stay
+    /// paused until a configuration change triggers another pull; after
+    /// that the previous settings are kept.
+    async fn report_failure(&self, failure: Failure, state: SettingsState) {
+        let paused = state == SettingsState::Pending;
+        let (log_message, shown_message) = match (failure, paused) {
+            (Failure::Invalid(err), true) => (
+                format!(
+                    "Invalid LanguageTool settings; checks are paused until valid settings are \
+                     received: {err}"
+                ),
+                format!(
+                    "LanguageTool: invalid settings: {err}. Checks are paused until valid \
+                     settings are received."
+                ),
+            ),
+            (Failure::Invalid(err), false) => (
+                format!("Invalid LanguageTool settings, keeping the previous ones: {err}"),
+                format!("LanguageTool: invalid settings: {err}. Keeping the previous settings."),
+            ),
+            (Failure::Unavailable(reason), true) => (
+                format!(
+                    "Couldn't get LanguageTool settings; checks are paused until valid settings \
+                     are received; a configuration change retries: {reason}"
+                ),
+                format!(
+                    "LanguageTool: couldn't get settings; checks are paused until valid settings \
+                     are received; a configuration change retries: {reason}"
+                ),
+            ),
+            (Failure::Unavailable(reason), false) => (
+                format!("Couldn't get LanguageTool settings, keeping the previous ones: {reason}"),
+                format!(
+                    "LanguageTool: couldn't get settings from the editor ({reason}). Keeping the \
+                     previous settings."
+                ),
+            ),
         };
-        let message = format!(
-            "Ignoring LanguageTool settings; keeping previous settings{previous}: {reason}"
-        );
-        log::error!("{message}");
-        self.client.log_message(MessageType::ERROR, message).await;
-        self.config_actor.mark_settings_ready();
+        let level = if paused {
+            log::error!("{log_message}");
+            MessageType::ERROR
+        } else {
+            log::warn!("{log_message}");
+            MessageType::WARNING
+        };
+        self.client.log_message(level, log_message).await;
+        self.client
+            .show_message(MessageType::ERROR, shown_message)
+            .await;
     }
 }
 

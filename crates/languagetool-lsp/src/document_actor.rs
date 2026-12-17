@@ -118,7 +118,10 @@ async fn run(
     // `changed()` below only fires for updates that happen after this.
     let (settings_ready, check_on_open) = {
         let config = actor.config.borrow_and_update();
-        (config.settings_ready, config.options.check_on_open)
+        (
+            config.settings_ready,
+            config.effective_settings.check_on_open,
+        )
     };
     if !settings_ready {
         actor.awaiting_settings = Some(DeferredTriggers {
@@ -151,7 +154,10 @@ impl DocumentActor {
     async fn config_changed(&mut self) {
         let (settings_ready, settings) = {
             let config = self.config.borrow_and_update();
-            (config.settings_ready, Arc::clone(&config.options))
+            (
+                config.settings_ready,
+                Arc::clone(&config.effective_settings),
+            )
         };
         if !settings_ready {
             return;
@@ -170,7 +176,7 @@ impl DocumentActor {
             ExternalEvent::Saved => {
                 if let Some(deferred) = &mut self.awaiting_settings {
                     deferred.save = true;
-                } else if self.config.borrow().options.check_on_save {
+                } else if self.config.borrow().effective_settings.check_on_save {
                     self.start_check().await;
                 }
             }
@@ -209,7 +215,7 @@ impl DocumentActor {
         }
         if let Some(deferred) = &mut self.awaiting_settings {
             deferred.change = true;
-        } else if self.config.borrow().options.check_while_typing {
+        } else if self.config.borrow().effective_settings.check_while_typing {
             self.schedule_debounced_check();
         }
     }
@@ -217,7 +223,7 @@ impl DocumentActor {
     fn schedule_debounced_check(&mut self) {
         self.generation += 1;
         let generation = self.generation;
-        let debounce = self.config.borrow().options.debounce_ms;
+        let debounce = self.config.borrow().effective_settings.debounce_ms;
         let internal = self.internal.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(debounce)).await;
@@ -229,7 +235,7 @@ impl DocumentActor {
         self.generation += 1;
         let generation = self.generation;
         let config = Arc::clone(&self.config.borrow());
-        match self.document.prepare_check(config.options_version) {
+        match self.document.prepare_check(config.settings_version) {
             PreparedCheck::Check(data) => {
                 let client = self.client.clone();
                 let language_tool = Arc::clone(&self.language_tool);
@@ -272,10 +278,10 @@ async fn run_check(
     let mut checks = tokio::task::JoinSet::new();
     for block in data.blocks {
         let language_tool = Arc::clone(language_tool);
-        let options = Arc::clone(&config.options);
+        let settings = Arc::clone(&config.effective_settings);
         checks.spawn(async move {
             let result = language_tool
-                .check_annotated(&block.annotated, &options)
+                .check_annotated(&block.annotated, &settings)
                 .await;
             (block, result)
         });
@@ -300,7 +306,7 @@ async fn run_check(
         &data.text,
         &data.index,
         data.version,
-        &config.options,
+        &config.effective_settings,
     )
 }
 
@@ -329,13 +335,13 @@ fn completed_blocks_from_responses(
     text: &str,
     index: &TextIndex,
     version: i32,
-    options: &Settings,
+    settings: &Settings,
 ) -> Vec<CheckedBlock> {
     responses
         .into_iter()
         .map(|(block, response)| {
             let diagnostics =
-                diagnostics_for_block(&block, response.matches, text, index, version, options);
+                diagnostics_for_block(&block, response.matches, text, index, version, settings);
             CheckedBlock {
                 byte_range: block.byte_range,
                 diagnostics,
@@ -350,7 +356,7 @@ fn diagnostics_for_block(
     text: &str,
     index: &TextIndex,
     version: i32,
-    options: &Settings,
+    settings: &Settings,
 ) -> Vec<RawDiagnostic> {
     let segments = text_segments_for_block(block);
     matches
@@ -359,7 +365,7 @@ fn diagnostics_for_block(
         .filter_map(|(item, lt_range)| {
             let doc_byte_range = map_lt_range_to_doc_bytes(&segments, lt_range)?;
             let matched_text = text.get(doc_byte_range.start.0..doc_byte_range.end.0)?;
-            if matched_text.trim().is_empty() || options.is_ignored_word(matched_text) {
+            if matched_text.trim().is_empty() || settings.is_ignored_word(matched_text) {
                 return None;
             }
 
@@ -369,10 +375,10 @@ fn diagnostics_for_block(
                 start: index.position(utf16_start),
                 end: index.position(utf16_end),
             };
-            let data = diagnostic_data_for_text(matched_text.to_string(), item, options, version);
+            let data = diagnostic_data_for_text(matched_text.to_string(), item, settings, version);
             Some(RawDiagnostic {
                 doc_byte_range,
-                diagnostic: make_lsp_diagnostic_for_range(range, item, options),
+                diagnostic: make_lsp_diagnostic_for_range(range, item, settings),
                 data,
             })
         })
@@ -503,7 +509,7 @@ mod tests {
             Some("plaintext".to_string()),
             "This are a tset.".to_string(),
         );
-        let options = Settings::default();
+        let settings = Settings::default();
         let request = prepare_test_request(document);
         let item = LanguageToolMatch {
             message: "Possible spelling mistake found.".to_string(),
@@ -534,7 +540,7 @@ mod tests {
             &request.text,
             &request.index,
             1,
-            &options,
+            &settings,
         );
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].diagnostic.range.start, Position::new(0, 11));
@@ -549,7 +555,7 @@ mod tests {
             Some("rust".to_string()),
             "let value = 1; // This are a comment.".to_string(),
         );
-        let options = Settings::default();
+        let settings = Settings::default();
         let request = prepare_test_request(document);
         let item = LanguageToolMatch {
             message: "The singular demonstrative pronoun does not agree.".to_string(),
@@ -575,7 +581,7 @@ mod tests {
             &request.text,
             &request.index,
             1,
-            &options,
+            &settings,
         );
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].diagnostic.range.start, Position::new(0, 18));
@@ -590,7 +596,7 @@ mod tests {
             Some("rust".to_string()),
             "let typoo = 1; // This are a comment.".to_string(),
         );
-        let options = Settings::default();
+        let settings = Settings::default();
         let request = prepare_test_request(document);
         let item = LanguageToolMatch {
             message: "Possible spelling mistake found.".to_string(),
@@ -619,7 +625,7 @@ mod tests {
             &request.text,
             &request.index,
             1,
-            &options,
+            &settings,
         );
         assert!(diagnostics.is_empty());
     }
@@ -632,7 +638,7 @@ mod tests {
             Some("plaintext".to_string()),
             "😀 This are a tset.".to_string(),
         );
-        let options = Settings::default();
+        let settings = Settings::default();
         let request = prepare_test_request(document);
         let item = LanguageToolMatch {
             message: "The verb 'are' is plural.".to_string(),
@@ -661,7 +667,7 @@ mod tests {
             &request.text,
             &request.index,
             1,
-            &options,
+            &settings,
         );
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].diagnostic.range.start, Position::new(0, 3));
