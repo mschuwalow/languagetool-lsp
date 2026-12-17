@@ -1,68 +1,61 @@
-use crate::config::{ClientOptions, ProjectConfig};
-use crate::languagetool::LanguageToolClient;
+use crate::config::{ProjectConfig, Settings};
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct RuntimeConfig {
-    pub client_options: ClientOptions,
+    pub settings: Settings,
     pub project_config: ProjectConfig,
-    /// `project_config` merged into `client_options`; what checks
-    /// actually use.
-    pub options: Arc<ClientOptions>,
-    /// Rebuilt alongside `options` from `client_options.backend`.
-    pub language_tool: Arc<LanguageToolClient>,
+    /// `project_config` merged into `settings`; what checks actually use.
+    pub options: Arc<Settings>,
     /// Bumped on every replacement, so a document's diagnostics cache
     /// can tell a check that ran under old options apart from the
     /// current ones.
     pub options_version: u64,
-    /// Bumped only when `client_options` (and therefore the resolved
-    /// project config path) changes, *not* on a project-config-only
-    /// reload. Sent to [`crate::project_config_watcher::ProjectConfigWatcher`]
-    /// alongside the new path and echoed back in its change
-    /// notifications, so a notification for a path this backend has
-    /// since moved on from can be recognized and dropped.
-    pub revision: u64,
+    /// Whether `settings` is the client's answer (or the client has none
+    /// to give) rather than the defaults installed at startup. Checking
+    /// waits for this so a document isn't checked with the wrong
+    /// language or rules first.
+    pub settings_ready: bool,
 }
 
 impl RuntimeConfig {
-    pub fn new(client_options: ClientOptions, project_config: ProjectConfig) -> Self {
-        let options = Arc::new(project_config.merged_options(&client_options));
-        let language_tool = Arc::new(LanguageToolClient::new(&client_options.backend));
+    pub fn new(settings: Settings, project_config: ProjectConfig, settings_ready: bool) -> Self {
+        let options = Arc::new(project_config.merged_options(&settings));
         Self {
-            client_options,
+            settings,
             project_config,
             options,
-            language_tool,
             options_version: 0,
-            revision: 0,
+            settings_ready,
         }
     }
 
-    pub fn with_new_client_options(
-        &self,
-        client_options: ClientOptions,
-        project_config: ProjectConfig,
-    ) -> Self {
-        let options = Arc::new(project_config.merged_options(&client_options));
-        let language_tool = Arc::new(LanguageToolClient::new(&client_options.backend));
+    pub fn with_new_settings(&self, settings: Settings) -> Self {
+        let options = Arc::new(self.project_config.merged_options(&settings));
         Self {
-            client_options,
-            project_config,
+            settings,
+            project_config: self.project_config.clone(),
             options,
-            language_tool,
             options_version: self.options_version + 1,
-            revision: self.revision + 1,
+            settings_ready: true,
         }
     }
 
     pub fn with_new_project_config(&self, project_config: ProjectConfig) -> Self {
-        let options = Arc::new(project_config.merged_options(&self.client_options));
+        let options = Arc::new(project_config.merged_options(&self.settings));
         Self {
-            client_options: self.client_options.clone(),
+            settings: self.settings.clone(),
             project_config,
             options,
-            language_tool: Arc::clone(&self.language_tool),
             options_version: self.options_version + 1,
-            revision: self.revision,
+            settings_ready: self.settings_ready,
+        }
+    }
+
+    pub fn with_settings_ready(&self) -> Self {
+        Self {
+            settings_ready: true,
+            ..self.clone()
         }
     }
 }

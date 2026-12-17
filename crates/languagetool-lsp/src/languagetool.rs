@@ -1,4 +1,4 @@
-use crate::config::{ClientOptions, LanguageToolBackend};
+use crate::config::{LanguageToolBackend, Settings};
 use languagetool_client as api;
 use serde::Serialize;
 use std::time::Duration;
@@ -25,23 +25,29 @@ pub enum LanguageToolError {
 
 #[derive(Debug, Clone)]
 pub struct LanguageToolClient {
+    backend: LanguageToolBackend,
     client: reqwest::Client,
 }
 
 impl LanguageToolClient {
     pub fn new(backend: &LanguageToolBackend) -> Self {
         Self {
+            backend: backend.clone(),
             client: http_client(backend.timeout()),
         }
+    }
+
+    pub fn backend(&self) -> &LanguageToolBackend {
+        &self.backend
     }
 
     pub async fn check_annotated(
         &self,
         data: &AnnotatedText,
-        options: &ClientOptions,
+        options: &Settings,
     ) -> Result<LanguageToolResponse, LanguageToolError> {
-        let endpoint = options.endpoint();
-        let api_base_url = options.api_base_url();
+        let endpoint = self.backend.endpoint();
+        let api_base_url = self.backend.api_base_url();
         log::debug!("Sending LanguageTool annotated request to {endpoint}");
         let preferred_variants = join_parameter(&options.preferred_variants);
         let disabled_rules = join_parameter(&options.disabled_rules);
@@ -59,7 +65,7 @@ impl LanguageToolClient {
         let enabled_rules = none_if_empty(&enabled_rules);
         let enabled_categories = none_if_empty(&enabled_categories);
         let level = options.level.map(|level| level.as_str());
-        let (username, api_key) = options.backend.credentials();
+        let (username, api_key) = self.backend.credentials();
 
         let configuration = api::apis::configuration::Configuration {
             base_path: api_base_url,

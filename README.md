@@ -5,7 +5,84 @@ Rust language server for LanguageTool-backed diagnostics and quick fixes.
 ## Workspace
 
 - `crates/languagetool-client`: checked-in Rust client generated from the official LanguageTool Swagger document.
-- `crates/languagetool-lsp`: LSP server using `tower-lsp` and the generated client crate.
+- `crates/languagetool-lsp`: LSP server using `tower-lsp-server` and the generated client crate.
+
+## Configuration
+
+Configuration is split in two: initialization options, which are read once at
+startup, and settings, which the server pulls from the client and which can
+change at any time.
+
+### Initialization options
+
+Changing these requires restarting the server.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `backend` | `{ "type": "custom" }` | Which LanguageTool server to use, see below. |
+| `projectConfigPath` | `.zed/languagetool.json` | Project config file, relative to the workspace root or absolute. |
+
+`backend` is one of:
+
+- `{ "type": "custom", "url": "http://localhost:8081", "timeoutMs": 10000 }`:
+  a self-hosted LanguageTool server. `url` and `timeoutMs` are optional and
+  default to the values shown.
+- `{ "type": "cloud", "username": "...", "apiKey": "...", "timeoutMs": 20000 }`:
+  the hosted API at `https://api.languagetool.org`. `username` and `apiKey` are
+  only sent when both are set; `timeoutMs` is optional and defaults to the value
+  shown.
+
+### Settings
+
+The server pulls these with `workspace/configuration` (section `languagetool`)
+after startup and pulls them again on every `workspace/didChangeConfiguration`.
+Each pull replaces the previous settings, so a key that is removed reverts to its
+default. Clients without `workspace/configuration` support can instead push
+`{ "languagetool": { ... } }` in `didChangeConfiguration`. Keys that are not
+settings are ignored, so `backend` and `projectConfigPath` have no effect here.
+
+| Setting | Default |
+| --- | --- |
+| `language` | `"en-US"` |
+| `motherTongue` | unset |
+| `preferredVariants` | `[]` |
+| `disabledRules` | `[]` |
+| `disabledCategories` | `[]` |
+| `enabledRules` | `[]` |
+| `enabledCategories` | `[]` |
+| `level` | unset (`"default"` or `"picky"`) |
+| `checkOnOpen` | `true` |
+| `checkOnSave` | `true` |
+| `checkWhileTyping` | `true` |
+| `debounceMs` | `750` |
+| `defaultDiagnosticSeverity` | `"hint"` (`"error"`, `"warning"`, `"information"` or `"hint"`) |
+| `diagnosticSeverityOverrides` | `{}` (category id to severity) |
+| `maxReplacements` | `8` |
+| `ignoredWords` | `[]` |
+
+The project config file holds `ignored_words`, `disabled_rules` and
+`disabled_categories`. Its entries are merged into the matching settings. The
+code actions "Ignore word", "Disable rule" and "Disable category" write to it.
+
+### Zed
+
+```json
+{
+  "lsp": {
+    "languagetool": {
+      "initialization_options": {
+        "backend": { "type": "custom", "url": "http://localhost:8081" },
+        "projectConfigPath": ".zed/languagetool.json"
+      },
+      "settings": {
+        "language": "de-DE",
+        "checkWhileTyping": false,
+        "ignoredWords": ["Zed"]
+      }
+    }
+  }
+}
+```
 
 ## Generate Client
 

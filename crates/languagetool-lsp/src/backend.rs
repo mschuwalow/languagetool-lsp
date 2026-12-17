@@ -1,12 +1,14 @@
-use crate::config::ClientOptions;
+use crate::config::{InitializationOptions, Settings};
 use crate::config_actor::{self, ConfigActorHandle};
 use crate::diagnostics::{SOURCE, parse_diagnostic_data};
 use crate::document_actor::{self, DocumentActorHandle};
+use crate::languagetool::LanguageToolClient;
 use crate::runtime_config::RuntimeConfig;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 use tower_lsp_server::Client;
 use tower_lsp_server::jsonrpc::{Error as RpcError, Result as RpcResult};
@@ -16,37 +18,104 @@ const COMMAND_IGNORE_WORD: &str = "languagetool.ignoreWordInWorkspace";
 const COMMAND_DISABLE_RULE: &str = "languagetool.disableRuleInWorkspace";
 const COMMAND_DISABLE_CATEGORY: &str = "languagetool.disableCategoryInWorkspace";
 
+const SETTINGS_SECTION: &str = "languagetool";
+const CONFIGURATION_REGISTRATION_ID: &str = "languagetool-config";
+
+/// What the client advertised in `initialize` about how it provides
+/// settings.
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigurationSupport {
+    /// `workspace/configuration`: settings are pulled from the client.
+    pub pull: bool,
+    /// `workspace/didChangeConfiguration` can be registered for at runtime.
+    pub did_change_dynamic_registration: bool,
+}
+
 pub struct LanguageServerBackend {
     client: Client,
+    init_options: InitializationOptions,
+    language_tool: Arc<LanguageToolClient>,
+    configuration_support: ConfigurationSupport,
+    client_request_timeout: Duration,
     config: watch::Receiver<Arc<RuntimeConfig>>,
     config_actor: ConfigActorHandle,
+    settings_puller: SettingsPuller,
     documents: Mutex<HashMap<String, DocumentActorHandle>>,
 }
 
 impl LanguageServerBackend {
-    pub async fn new(client: Client, root: Option<PathBuf>, client_options: ClientOptions) -> Self {
-        let (config_actor, config) = config_actor::spawn(root, client_options).await;
+    pub async fn new(
+        client: Client,
+        root: Option<PathBuf>,
+        init_options: InitializationOptions,
+        configuration_support: ConfigurationSupport,
+        client_request_timeout: Duration,
+    ) -> Self {
+        let (config_actor, config) =
+            config_actor::spawn(root, &init_options, !configuration_support.pull).await;
+        let language_tool = Arc::new(LanguageToolClient::new(&init_options.backend));
+        let settings_puller = SettingsPuller {
+            client: client.clone(),
+            config_actor: config_actor.clone(),
+            lock: Arc::new(Mutex::new(())),
+            timeout: client_request_timeout,
+        };
         Self {
             client,
+            init_options,
+            language_tool,
+            configuration_support,
+            client_request_timeout,
             config,
             config_actor,
+            settings_puller,
             documents: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn options(&self) -> Arc<ClientOptions> {
-        Arc::clone(&self.config.borrow().options)
+    pub fn endpoint(&self) -> String {
+        self.init_options.backend.endpoint()
     }
 
-    pub async fn log_ready(&self) {
-        let options = self.options();
-        log::info!("LanguageTool LSP ready: {}", options.endpoint());
+    pub async fn initialized(&self) {
+        let endpoint = self.endpoint();
+        log::info!("LanguageTool LSP ready: {endpoint}");
         self.client
             .log_message(
                 MessageType::INFO,
-                format!("LanguageTool LSP ready: {}", options.endpoint()),
+                format!("LanguageTool LSP ready: {endpoint}"),
             )
             .await;
+
+        // Requests to the client are awaited on their own task so this
+        // handler never waits on the client's reply.
+        let client = self.client.clone();
+        let support = self.configuration_support;
+        let timeout = self.client_request_timeout;
+        let puller = self.settings_puller.clone();
+        tokio::spawn(async move {
+            if support.did_change_dynamic_registration {
+                register_for_configuration_changes(&client, timeout).await;
+            }
+            if support.pull {
+                puller.pull().await;
+            }
+        });
+    }
+
+    pub async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
+        if self.configuration_support.pull {
+            let puller = self.settings_puller.clone();
+            tokio::spawn(async move { puller.pull().await });
+            return;
+        }
+
+        match params.settings.get(SETTINGS_SECTION) {
+            Some(settings) if !settings.is_null() => {
+                self.settings_puller.apply(settings.clone()).await;
+            }
+            _ => log::debug!("Ignoring configuration change without `{SETTINGS_SECTION}` settings"),
+        }
     }
 
     pub async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -54,6 +123,7 @@ impl LanguageServerBackend {
         let handle = document_actor::spawn(
             self.client.clone(),
             self.config.clone(),
+            Arc::clone(&self.language_tool),
             &params.text_document,
         );
         if self
@@ -98,11 +168,7 @@ impl LanguageServerBackend {
     ) -> RpcResult<Option<CodeActionResponse>> {
         let mut actions = Vec::new();
         let uri = params.text_document.uri;
-        let project_config_display_path = self
-            .config
-            .borrow()
-            .client_options
-            .project_config_display_path();
+        let project_config_display_path = self.init_options.project_config_display_path();
 
         for diagnostic in params.context.diagnostics {
             if diagnostic.source.as_deref() != Some(SOURCE) {
@@ -161,27 +227,6 @@ impl LanguageServerBackend {
         Ok((!actions.is_empty()).then_some(actions))
     }
 
-    pub async fn with_new_config_from_settings(&self, settings: Value) {
-        if settings == Value::Null {
-            log::debug!("Ignoring null configuration change notification");
-            return;
-        }
-
-        match ClientOptions::parse_value(settings) {
-            Ok(client_options) => {
-                log::info!("LanguageTool configuration changed; reloading options");
-                self.config_actor.apply_client_options(client_options);
-            }
-            Err(err) => {
-                let message = format!(
-                    "Ignoring invalid LanguageTool configuration change; keeping previous options: {err}"
-                );
-                log::error!("{message}");
-                self.client.log_message(MessageType::ERROR, message).await;
-            }
-        }
-    }
-
     pub async fn handle_execute_command(&self, params: ExecuteCommandParams) -> RpcResult<()> {
         log::info!("Executing command {}", params.command);
         let first_arg = params.arguments.first().and_then(Value::as_str);
@@ -210,6 +255,90 @@ impl LanguageServerBackend {
             }
         };
         result.map_err(RpcError::invalid_params)
+    }
+}
+
+/// Fetches settings from the client and hands them to the config actor.
+/// Pulls are serialized through `lock`, so a slow response can't be
+/// applied over the result of a pull that started after it.
+#[derive(Clone)]
+struct SettingsPuller {
+    client: Client,
+    config_actor: ConfigActorHandle,
+    lock: Arc<Mutex<()>>,
+    timeout: Duration,
+}
+
+impl SettingsPuller {
+    async fn pull(&self) {
+        let _serialized = self.lock.lock().await;
+        let items = vec![ConfigurationItem {
+            scope_uri: None,
+            section: Some(SETTINGS_SECTION.to_string()),
+        }];
+        match tokio::time::timeout(self.timeout, self.client.configuration(items)).await {
+            Ok(Ok(values)) => match values.into_iter().next() {
+                Some(settings) => self.apply(settings).await,
+                None => {
+                    self.keep_previous("the client returned no configuration for it".to_string())
+                        .await
+                }
+            },
+            Ok(Err(err)) => {
+                self.keep_previous(format!("fetching it from the client failed: {err}"))
+                    .await
+            }
+            Err(_) => {
+                self.keep_previous(format!(
+                    "the client didn't answer within {:?}",
+                    self.timeout
+                ))
+                .await
+            }
+        }
+    }
+
+    /// `null` is how clients say "nothing configured", which is a full
+    /// answer like any other and so resets to the defaults.
+    async fn apply(&self, settings: Value) {
+        if settings.is_null() {
+            self.config_actor.apply_settings(Settings::default());
+            return;
+        }
+
+        match serde_json::from_value::<Settings>(settings) {
+            Ok(settings) => {
+                log::info!("LanguageTool configuration changed; reloading settings");
+                self.config_actor.apply_settings(settings);
+            }
+            Err(err) => {
+                self.keep_previous(format!("it is invalid: {err}")).await;
+            }
+        }
+    }
+
+    async fn keep_previous(&self, reason: String) {
+        let message =
+            format!("Ignoring LanguageTool settings; keeping previous settings: {reason}");
+        log::error!("{message}");
+        self.client.log_message(MessageType::ERROR, message).await;
+        self.config_actor.mark_settings_ready();
+    }
+}
+
+async fn register_for_configuration_changes(client: &Client, timeout: Duration) {
+    let registration = Registration {
+        id: CONFIGURATION_REGISTRATION_ID.to_string(),
+        method: "workspace/didChangeConfiguration".to_string(),
+        register_options: None,
+    };
+    match tokio::time::timeout(timeout, client.register_capability(vec![registration])).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => log::warn!("Failed to register for configuration changes: {err}"),
+        Err(_) => log::warn!(
+            "The client didn't answer the registration for configuration changes within \
+             {timeout:?}"
+        ),
     }
 }
 

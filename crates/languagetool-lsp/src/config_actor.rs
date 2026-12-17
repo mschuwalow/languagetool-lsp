@@ -1,5 +1,5 @@
-use crate::config::{ClientOptions, ProjectConfig};
-use crate::project_config_watcher::{ProjectConfigChanged, ProjectConfigWatcher};
+use crate::config::{InitializationOptions, ProjectConfig, Settings};
+use crate::project_config_watcher::{self, ProjectConfigChanged};
 use crate::runtime_config::RuntimeConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,7 +8,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 type ProjectConfigUpdate = Box<dyn FnOnce(&mut ProjectConfig) -> bool + Send>;
 
 enum ConfigEvent {
-    ApplyClientOptions(Box<ClientOptions>),
+    ApplySettings(Box<Settings>),
+    MarkSettingsReady,
     UpdateProjectConfig(ProjectConfigUpdate, oneshot::Sender<Result<(), String>>),
 }
 
@@ -16,10 +17,14 @@ enum ConfigEvent {
 pub struct ConfigActorHandle(mpsc::UnboundedSender<ConfigEvent>);
 
 impl ConfigActorHandle {
-    pub fn apply_client_options(&self, client_options: ClientOptions) {
-        let _ = self
-            .0
-            .send(ConfigEvent::ApplyClientOptions(Box::new(client_options)));
+    pub fn apply_settings(&self, settings: Settings) {
+        let _ = self.0.send(ConfigEvent::ApplySettings(Box::new(settings)));
+    }
+
+    /// For when the client had no (valid) settings to give: keeps the
+    /// current ones but lets checks start.
+    pub fn mark_settings_ready(&self) {
+        let _ = self.0.send(ConfigEvent::MarkSettingsReady);
     }
 
     pub async fn update_project_config(
@@ -38,21 +43,24 @@ impl ConfigActorHandle {
 
 pub async fn spawn(
     root: Option<PathBuf>,
-    client_options: ClientOptions,
+    init_options: &InitializationOptions,
+    settings_ready: bool,
 ) -> (ConfigActorHandle, watch::Receiver<Arc<RuntimeConfig>>) {
-    let project_config_path = client_options.resolved_project_config_path(root.as_deref());
+    let project_config_path = init_options.resolved_project_config_path(root.as_deref());
     let project_config = load_project_config(project_config_path.as_deref()).await;
-    let runtime_config = Arc::new(RuntimeConfig::new(client_options, project_config));
+    let runtime_config = Arc::new(RuntimeConfig::new(
+        Settings::default(),
+        project_config,
+        settings_ready,
+    ));
 
-    let (watcher, watcher_events) = ProjectConfigWatcher::spawn();
-    watcher.set_watch_target(project_config_path, runtime_config.revision);
+    let watcher_events = project_config_watcher::spawn(project_config_path.clone());
 
     let (config_tx, config_rx) = watch::channel(runtime_config);
     let (events_tx, events_rx) = mpsc::unbounded_channel();
 
     let actor = ConfigActor {
-        root,
-        watcher,
+        project_config_path,
         config_tx,
     };
     tokio::spawn(run(actor, events_rx, watcher_events));
@@ -61,8 +69,7 @@ pub async fn spawn(
 }
 
 struct ConfigActor {
-    root: Option<PathBuf>,
-    watcher: ProjectConfigWatcher,
+    project_config_path: Option<PathBuf>,
     config_tx: watch::Sender<Arc<RuntimeConfig>>,
 }
 
@@ -71,36 +78,27 @@ impl ConfigActor {
         Arc::clone(&self.config_tx.borrow())
     }
 
-    async fn apply_client_options(&self, client_options: ClientOptions) {
-        let project_config_path = client_options.resolved_project_config_path(self.root.as_deref());
-        let project_config = load_project_config(project_config_path.as_deref()).await;
-        let new_config = self
-            .current()
-            .with_new_client_options(client_options, project_config);
-        self.watcher
-            .set_watch_target(project_config_path, new_config.revision);
-        let _ = self.config_tx.send(Arc::new(new_config));
-    }
-
-    // The watcher tags its notifications with the revision that was current
-    // when it was told to watch; if that no longer matches, a
-    // `didChangeConfiguration` has since moved on to a different path (or
-    // reloaded the same path itself), making this notification stale.
-    async fn project_config_changed(&self, revision: u64) {
+    fn apply_settings(&self, settings: Settings) {
         let current = self.current();
-        if current.revision != revision {
-            log::debug!(
-                "Dropping stale project config change notification for revision {revision} \
-                 (current revision is {})",
-                current.revision
-            );
+        if current.settings == settings {
+            self.mark_settings_ready();
             return;
         }
+        let _ = self
+            .config_tx
+            .send(Arc::new(current.with_new_settings(settings)));
+    }
 
-        let project_config_path = current
-            .client_options
-            .resolved_project_config_path(self.root.as_deref());
-        let project_config = load_project_config(project_config_path.as_deref()).await;
+    fn mark_settings_ready(&self) {
+        let current = self.current();
+        if !current.settings_ready {
+            let _ = self.config_tx.send(Arc::new(current.with_settings_ready()));
+        }
+    }
+
+    async fn project_config_changed(&self) {
+        let current = self.current();
+        let project_config = load_project_config(self.project_config_path.as_deref()).await;
         if project_config == current.project_config {
             return;
         }
@@ -115,11 +113,7 @@ impl ConfigActor {
     // single path for installing a new project config regardless of
     // whether it came from a hand edit or from here.
     async fn update_project_config(&self, update: ProjectConfigUpdate) -> Result<(), String> {
-        let current = self.current();
-        let Some(path) = current
-            .client_options
-            .resolved_project_config_path(self.root.as_deref())
-        else {
+        let Some(path) = self.project_config_path.as_deref() else {
             return Err(
                 "No workspace folder is open and `projectConfigPath` is not an absolute path; \
                  can't persist project config"
@@ -127,13 +121,13 @@ impl ConfigActor {
             );
         };
 
-        let mut project_config = current.project_config.clone();
+        let mut project_config = self.current().project_config.clone();
         if !update(&mut project_config) {
             return Ok(());
         }
 
         project_config
-            .save(&path)
+            .save(path)
             .await
             .map_err(|err| format!("Failed to save project config: {err}"))?;
         log::info!(
@@ -155,17 +149,16 @@ async fn run(
             event = events.recv() => {
                 let Some(event) = event else { break };
                 match event {
-                    ConfigEvent::ApplyClientOptions(client_options) => {
-                        actor.apply_client_options(*client_options).await;
-                    }
+                    ConfigEvent::ApplySettings(settings) => actor.apply_settings(*settings),
+                    ConfigEvent::MarkSettingsReady => actor.mark_settings_ready(),
                     ConfigEvent::UpdateProjectConfig(update, reply) => {
                         let _ = reply.send(actor.update_project_config(update).await);
                     }
                 }
             }
             changed = watcher_events.recv() => {
-                let Some(ProjectConfigChanged { revision }) = changed else { break };
-                actor.project_config_changed(revision).await;
+                let Some(ProjectConfigChanged) = changed else { break };
+                actor.project_config_changed().await;
             }
         }
     }

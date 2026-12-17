@@ -1,4 +1,4 @@
-use crate::config::ClientOptions;
+use crate::config::Settings;
 use crate::languagetool::LanguageToolMatch;
 use crate::text_index::{ByteRange, Utf16Range};
 use serde::{Deserialize, Serialize};
@@ -49,7 +49,7 @@ pub struct CheckedBlock {
 pub fn make_lsp_diagnostic_for_range(
     range: Range,
     item: &LanguageToolMatch,
-    options: &ClientOptions,
+    options: &Settings,
 ) -> Diagnostic {
     let rule_id = item.rule.as_ref().map(|rule| rule.id.as_str());
     Diagnostic {
@@ -68,7 +68,7 @@ pub fn make_lsp_diagnostic_for_range(
 pub fn diagnostic_data_for_text(
     matched_text: String,
     item: &LanguageToolMatch,
-    options: &ClientOptions,
+    options: &Settings,
     document_version: i32,
 ) -> DiagnosticData {
     let rule = item.rule.as_deref();
@@ -96,7 +96,7 @@ pub fn match_utf16_range(item: &LanguageToolMatch) -> Option<Utf16Range> {
     ))
 }
 
-pub fn severity_for(item: &LanguageToolMatch, options: &ClientOptions) -> DiagnosticSeverity {
+pub fn severity_for(item: &LanguageToolMatch, options: &Settings) -> DiagnosticSeverity {
     let default_severity = options.default_diagnostic_severity.as_lsp();
 
     let Some(category_id) = item.rule.as_ref().and_then(|r| r.category.id.clone()) else {
@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn maps_grammar_to_hint() {
-        let options = ClientOptions::default();
+        let options = Settings::default();
         assert_eq!(
             severity_for(&lt_match("THIS_NNS", "GRAMMAR"), &options),
             DiagnosticSeverity::HINT

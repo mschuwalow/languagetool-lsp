@@ -1,10 +1,12 @@
-use crate::config::{ClientOptions, LanguageToolBackend};
+use crate::config::{LanguageToolBackend, Settings};
 use crate::diagnostics::{
     CheckedBlock, RawDiagnostic, diagnostic_data_for_text, make_lsp_diagnostic_for_range,
     match_utf16_range,
 };
 use crate::document::{Document, PreparedCheck, PreparedCheckData};
-use crate::languagetool::{Annotation, LanguageToolError, LanguageToolMatch, LanguageToolResponse};
+use crate::languagetool::{
+    Annotation, LanguageToolClient, LanguageToolError, LanguageToolMatch, LanguageToolResponse,
+};
 use crate::masking::CheckBlock;
 use crate::runtime_config::RuntimeConfig;
 use crate::text_index::{ByteRange, TextIndex, Utf16Range};
@@ -55,6 +57,7 @@ impl DocumentActorHandle {
 pub fn spawn(
     client: Client,
     config: watch::Receiver<Arc<RuntimeConfig>>,
+    language_tool: Arc<LanguageToolClient>,
     text_document: &TextDocumentItem,
 ) -> DocumentActorHandle {
     let (external_tx, external_rx) = mpsc::unbounded_channel();
@@ -63,8 +66,10 @@ pub fn spawn(
         document: Document::from_text_document(text_document),
         client,
         config,
+        language_tool,
         internal: internal_tx,
         generation: 0,
+        awaiting_settings: None,
     };
     tokio::spawn(run(actor, external_rx, internal_rx));
     DocumentActorHandle(external_tx)
@@ -74,8 +79,31 @@ struct DocumentActor {
     document: Document,
     client: Client,
     config: watch::Receiver<Arc<RuntimeConfig>>,
+    language_tool: Arc<LanguageToolClient>,
     internal: mpsc::UnboundedSender<InternalEvent>,
     generation: u64,
+    /// `Some` while the client's settings haven't been resolved yet; no
+    /// check is sent until then, so the document isn't checked with the
+    /// wrong language or rules first.
+    awaiting_settings: Option<DeferredTriggers>,
+}
+
+/// What would have started a check while the settings were still
+/// unresolved. Whether each one actually checks depends on the settings,
+/// so that is decided once they arrive.
+#[derive(Default)]
+struct DeferredTriggers {
+    open: bool,
+    save: bool,
+    change: bool,
+}
+
+impl DeferredTriggers {
+    fn any_enabled(&self, settings: &Settings) -> bool {
+        (self.open && settings.check_on_open)
+            || (self.save && settings.check_on_save)
+            || (self.change && settings.check_while_typing)
+    }
 }
 
 async fn run(
@@ -86,7 +114,18 @@ async fn run(
     let uri = actor.document.uri().clone();
     log::info!("Opened document {}", uri.as_str());
 
-    if actor.config.borrow().options.check_on_open {
+    // `borrow_and_update` also marks the current config as seen, so
+    // `changed()` below only fires for updates that happen after this.
+    let (settings_ready, check_on_open) = {
+        let config = actor.config.borrow_and_update();
+        (config.settings_ready, config.options.check_on_open)
+    };
+    if !settings_ready {
+        actor.awaiting_settings = Some(DeferredTriggers {
+            open: true,
+            ..DeferredTriggers::default()
+        });
+    } else if check_on_open {
         actor.start_check().await;
     }
 
@@ -97,7 +136,7 @@ async fn run(
                 None => break,
             },
             Some(event) = internal.recv() => actor.handle_internal(event).await,
-            Ok(()) = actor.config.changed() => actor.start_check().await,
+            Ok(()) = actor.config.changed() => actor.config_changed().await,
         }
     }
 
@@ -109,13 +148,32 @@ async fn run(
 }
 
 impl DocumentActor {
+    async fn config_changed(&mut self) {
+        let (settings_ready, settings) = {
+            let config = self.config.borrow_and_update();
+            (config.settings_ready, Arc::clone(&config.options))
+        };
+        if !settings_ready {
+            return;
+        }
+        if let Some(deferred) = self.awaiting_settings.take()
+            && !deferred.any_enabled(&settings)
+        {
+            return;
+        }
+        self.start_check().await;
+    }
+
     async fn handle_external(&mut self, event: ExternalEvent) {
         match event {
             ExternalEvent::Changed { version, changes } => self.apply_changes(version, changes),
-            ExternalEvent::Saved if self.config.borrow().options.check_on_save => {
-                self.start_check().await;
+            ExternalEvent::Saved => {
+                if let Some(deferred) = &mut self.awaiting_settings {
+                    deferred.save = true;
+                } else if self.config.borrow().options.check_on_save {
+                    self.start_check().await;
+                }
             }
-            ExternalEvent::Saved => {}
         }
     }
 
@@ -149,7 +207,9 @@ impl DocumentActor {
                 None => self.document.full_update(version, change.text),
             }
         }
-        if self.config.borrow().options.check_while_typing {
+        if let Some(deferred) = &mut self.awaiting_settings {
+            deferred.change = true;
+        } else if self.config.borrow().options.check_while_typing {
             self.schedule_debounced_check();
         }
     }
@@ -172,9 +232,10 @@ impl DocumentActor {
         match self.document.prepare_check(config.options_version) {
             PreparedCheck::Check(data) => {
                 let client = self.client.clone();
+                let language_tool = Arc::clone(&self.language_tool);
                 let internal = self.internal.clone();
                 tokio::spawn(async move {
-                    let checked_blocks = run_check(data, &config, &client).await;
+                    let checked_blocks = run_check(data, &config, &language_tool, &client).await;
                     let _ = internal.send(InternalEvent::CheckCompleted {
                         generation,
                         checked_blocks,
@@ -205,11 +266,12 @@ impl DocumentActor {
 async fn run_check(
     data: PreparedCheckData,
     config: &RuntimeConfig,
+    language_tool: &Arc<LanguageToolClient>,
     client: &Client,
 ) -> Vec<CheckedBlock> {
     let mut checks = tokio::task::JoinSet::new();
     for block in data.blocks {
-        let language_tool = Arc::clone(&config.language_tool);
+        let language_tool = Arc::clone(language_tool);
         let options = Arc::clone(&config.options);
         checks.spawn(async move {
             let result = language_tool
@@ -223,7 +285,7 @@ async fn run_check(
     while let Some(result) = checks.join_next().await {
         match result {
             Ok((block, Ok(response))) => responses.push((block, response)),
-            Ok((_, Err(err))) => log_check_error(client, &config.options, err).await,
+            Ok((_, Err(err))) => log_check_error(client, language_tool.backend(), err).await,
             Err(err) => {
                 let message = format!("LanguageTool check task failed: {err}");
                 log::warn!("{message}");
@@ -242,14 +304,12 @@ async fn run_check(
     )
 }
 
-async fn log_check_error(client: &Client, options: &ClientOptions, err: LanguageToolError) {
+async fn log_check_error(client: &Client, backend: &LanguageToolBackend, err: LanguageToolError) {
     let message = match &err {
-        LanguageToolError::Api { .. }
-            if matches!(options.backend, LanguageToolBackend::Custom { .. }) =>
-        {
+        LanguageToolError::Api { .. } if matches!(backend, LanguageToolBackend::Custom { .. }) => {
             format!(
                 "LanguageTool is not reachable at {}. Is the custom server running? {err}",
-                options.endpoint()
+                backend.endpoint()
             )
         }
         _ => format!("LanguageTool check failed: {err}"),
@@ -269,7 +329,7 @@ fn completed_blocks_from_responses(
     text: &str,
     index: &TextIndex,
     version: i32,
-    options: &ClientOptions,
+    options: &Settings,
 ) -> Vec<CheckedBlock> {
     responses
         .into_iter()
@@ -290,7 +350,7 @@ fn diagnostics_for_block(
     text: &str,
     index: &TextIndex,
     version: i32,
-    options: &ClientOptions,
+    options: &Settings,
 ) -> Vec<RawDiagnostic> {
     let segments = text_segments_for_block(block);
     matches
@@ -412,6 +472,30 @@ mod tests {
     }
 
     #[test]
+    fn deferred_triggers_are_judged_by_the_real_settings() {
+        let all_off = Settings {
+            check_on_open: false,
+            check_on_save: false,
+            check_while_typing: false,
+            ..Settings::default()
+        };
+        let trigger = |open, save, change| DeferredTriggers { open, save, change };
+
+        assert!(!trigger(false, false, false).any_enabled(&Settings::default()));
+        assert!(trigger(true, false, false).any_enabled(&Settings::default()));
+        assert!(trigger(false, true, false).any_enabled(&Settings::default()));
+        assert!(trigger(false, false, true).any_enabled(&Settings::default()));
+
+        assert!(!trigger(true, true, true).any_enabled(&all_off));
+        let save_only = Settings {
+            check_on_save: true,
+            ..all_off
+        };
+        assert!(trigger(false, true, false).any_enabled(&save_only));
+        assert!(!trigger(true, false, true).any_enabled(&save_only));
+    }
+
+    #[test]
     fn builds_diagnostics_for_document() {
         let document = Document::new(
             "file:///tmp/test.txt".parse::<Uri>().unwrap(),
@@ -419,7 +503,7 @@ mod tests {
             Some("plaintext".to_string()),
             "This are a tset.".to_string(),
         );
-        let options = ClientOptions::default();
+        let options = Settings::default();
         let request = prepare_test_request(document);
         let item = LanguageToolMatch {
             message: "Possible spelling mistake found.".to_string(),
@@ -465,7 +549,7 @@ mod tests {
             Some("rust".to_string()),
             "let value = 1; // This are a comment.".to_string(),
         );
-        let options = ClientOptions::default();
+        let options = Settings::default();
         let request = prepare_test_request(document);
         let item = LanguageToolMatch {
             message: "The singular demonstrative pronoun does not agree.".to_string(),
@@ -506,7 +590,7 @@ mod tests {
             Some("rust".to_string()),
             "let typoo = 1; // This are a comment.".to_string(),
         );
-        let options = ClientOptions::default();
+        let options = Settings::default();
         let request = prepare_test_request(document);
         let item = LanguageToolMatch {
             message: "Possible spelling mistake found.".to_string(),
@@ -548,7 +632,7 @@ mod tests {
             Some("plaintext".to_string()),
             "😀 This are a tset.".to_string(),
         );
-        let options = ClientOptions::default();
+        let options = Settings::default();
         let request = prepare_test_request(document);
         let item = LanguageToolMatch {
             message: "The verb 'are' is plural.".to_string(),
