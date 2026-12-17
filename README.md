@@ -15,7 +15,7 @@ change at any time.
 
 ### Initialization options
 
-Changing these requires restarting the server.
+Changing these requires restarting the server. Invalid options make the server fail to start with an error.
 
 | Option | Default | Description |
 | --- | --- | --- |

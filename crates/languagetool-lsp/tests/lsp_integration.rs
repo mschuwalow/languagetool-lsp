@@ -175,6 +175,21 @@ impl TestContext {
         result
     }
 
+    /// `initialize` params with no client capabilities and the given raw
+    /// `initializationOptions` (omitted for `None`).
+    fn minimal_initialize_params(&self, initialization_options: Option<Value>) -> Value {
+        let mut params = json!({
+            "capabilities": {},
+            "processId": null,
+            "rootUri": self.root_uri(),
+            "workspaceFolders": [{ "name": "test", "uri": self.root_uri() }],
+        });
+        if let Some(initialization_options) = initialization_options {
+            params["initializationOptions"] = initialization_options;
+        }
+        params
+    }
+
     async fn open_document(&mut self, uri: &Uri, language_id: &str, text: &str) {
         self.notify(
             "textDocument/didOpen",
@@ -730,6 +745,62 @@ async fn duplicate_initialize_request_is_rejected() {
         .await;
 
     assert_eq!(error["code"], json!(-32600), "expected InvalidRequest");
+}
+
+#[tokio::test]
+async fn initialize_without_initialization_options_uses_the_defaults() {
+    let mut ctx = TestContext::new();
+
+    let params = ctx.minimal_initialize_params(None);
+    let result = ctx.request("initialize", params).await;
+    ctx.notify("initialized", json!({})).await;
+
+    assert!(result["capabilities"]["codeActionProvider"].is_object());
+    ctx.wait_log_message("http://localhost:8081/v2/check").await;
+}
+
+#[tokio::test]
+async fn invalid_initialization_options_fail_initialize() {
+    for initialization_options in [
+        json!({ "backend": { "type": "elsewhere" } }),
+        json!({ "backend": { "type": "custom", "url": 5 } }),
+        json!({ "projectConfigPath": 5 }),
+    ] {
+        let mut ctx = TestContext::new();
+
+        let params = ctx.minimal_initialize_params(Some(initialization_options.clone()));
+        let error = ctx.request_error("initialize", params).await;
+
+        assert_eq!(error["code"], json!(-32602), "{initialization_options}");
+        assert_eq!(error["data"]["retry"], json!(false));
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Invalid LanguageTool initialization")),
+            "unexpected message: {error}"
+        );
+
+        // The failed `initialize` leaves the server uninitialized.
+        let uri = ctx.doc_uri("document.txt");
+        let error = ctx
+            .request_error(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "range": {
+                        "start": { "line": 0, "character": 0 },
+                        "end": { "line": 0, "character": 0 }
+                    },
+                    "context": { "diagnostics": [] }
+                }),
+            )
+            .await;
+        assert_eq!(
+            error["code"],
+            json!(-32002),
+            "expected ServerNotInitialized"
+        );
+    }
 }
 
 #[tokio::test]

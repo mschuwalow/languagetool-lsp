@@ -1,6 +1,6 @@
 use crate::backend::{ConfigurationSupport, LanguageServerBackend};
 use crate::config::InitializationOptions;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -43,6 +43,19 @@ fn not_initialized_error() -> RpcError {
 fn duplicate_initialize_error() -> RpcError {
     log::warn!("Received duplicate `initialize` request; rejecting");
     RpcError::invalid_request()
+}
+
+/// Error returned from `initialize` for initialization options that don't
+/// parse. `retry: false` is the `InitializeError` field that tells the
+/// client that restarting with the same options can't succeed.
+fn invalid_initialization_options_error(err: &serde_json::Error) -> RpcError {
+    let message = format!("Invalid LanguageTool initialization options: {err}");
+    log::error!("{message}");
+    RpcError {
+        code: ErrorCode::InvalidParams,
+        message: Cow::Owned(message),
+        data: Some(json!({ "retry": false })),
+    }
 }
 
 pub struct LanguageServer {
@@ -92,7 +105,8 @@ impl tower_lsp_server::LanguageServer for LanguageServer {
             );
         }
         let configuration_support = configuration_support(&params.capabilities);
-        let init_options = InitializationOptions::from_value(params.initialization_options);
+        let init_options = InitializationOptions::from_value(params.initialization_options)
+            .map_err(|err| invalid_initialization_options_error(&err))?;
         let root_display = root
             .as_deref()
             .map(|root| root.display().to_string())

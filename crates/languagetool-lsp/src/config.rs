@@ -164,20 +164,14 @@ impl Default for InitializationOptions {
 }
 
 impl InitializationOptions {
-    pub fn from_value(value: Option<Value>) -> Self {
-        match value {
-            Some(value) => {
-                let unknown = unknown_option_keys(&value);
-                if !unknown.is_empty() {
-                    log::warn!("Ignoring unknown initialization options: {unknown:?}");
-                }
-                serde_json::from_value(value).unwrap_or_else(|err| {
-                    log::error!("Failed to parse initialization options, using defaults: {err}");
-                    Self::default()
-                })
-            }
-            None => Self::default(),
-        }
+    /// Absent or `null` options mean the defaults. Options of the wrong
+    /// shape are an error rather than a silent fallback, since a dropped
+    /// `backend` would send every check to the wrong server.
+    pub fn from_value(value: Option<Value>) -> Result<Self, serde_json::Error> {
+        let Some(value) = value.filter(|value| !value.is_null()) else {
+            return Ok(Self::default());
+        };
+        serde_json::from_value(value)
     }
 
     /// Resolves the configured `projectConfigPath` against the workspace
@@ -197,22 +191,6 @@ impl InitializationOptions {
     pub fn project_config_display_path(&self) -> String {
         self.project_config_path.trim().to_string()
     }
-}
-
-fn unknown_option_keys(value: &Value) -> Vec<&str> {
-    const KNOWN: [&str; 2] = ["backend", "projectConfigPath"];
-    value
-        .as_object()
-        .map(|object| {
-            let mut keys: Vec<&str> = object
-                .keys()
-                .map(String::as_str)
-                .filter(|key| !KNOWN.contains(key))
-                .collect();
-            keys.sort_unstable();
-            keys
-        })
-        .unwrap_or_default()
 }
 
 /// Pulled from the client's `languagetool` configuration section; each pull
@@ -413,7 +391,8 @@ mod tests {
 
         let options = InitializationOptions::from_value(Some(serde_json::json!({
             "backend": { "type": "custom", "timeoutMs": 5_000 }
-        })));
+        })))
+        .unwrap();
         assert_eq!(options.backend.timeout(), Duration::from_millis(5_000));
     }
 
@@ -448,7 +427,8 @@ mod tests {
         let options = InitializationOptions::from_value(Some(serde_json::json!({
             "backend": { "type": "cloud", "username": "user", "apiKey": "key" },
             "projectConfigPath": ".config/languagetool/project.json"
-        })));
+        })))
+        .unwrap();
         assert_eq!(
             options.backend,
             LanguageToolBackend::Cloud {
@@ -470,31 +450,36 @@ mod tests {
             "backend": { "type": "custom", "url": "https://lt.example.test" },
             "language": "de-DE",
             "checkOnSave": false
-        })));
+        })))
+        .unwrap();
         assert_eq!(options.backend.base_url(), "https://lt.example.test");
         assert_eq!(options.project_config_path, ".zed/languagetool.json");
     }
 
     #[test]
-    fn reports_unknown_initialization_option_keys() {
-        let value = serde_json::json!({
-            "backend": { "type": "custom" },
-            "projectConfigPath": "x.json",
-            "language": "de-DE",
-            "checkOnSave": false
-        });
-        assert_eq!(unknown_option_keys(&value), ["checkOnSave", "language"]);
-        assert!(unknown_option_keys(&serde_json::json!({ "backend": {} })).is_empty());
-        assert!(unknown_option_keys(&Value::Null).is_empty());
+    fn missing_or_null_initialization_options_are_the_defaults() {
+        for value in [None, Some(Value::Null)] {
+            let options = InitializationOptions::from_value(value).unwrap();
+            assert_eq!(options.backend, LanguageToolBackend::default());
+            assert_eq!(options.project_config_path, ".zed/languagetool.json");
+        }
     }
 
     #[test]
-    fn invalid_initialization_options_fall_back_to_defaults() {
-        let options = InitializationOptions::from_value(Some(serde_json::json!({
-            "backend": "not a backend"
-        })));
-        assert_eq!(options.backend, LanguageToolBackend::default());
-        assert_eq!(options.project_config_path, ".zed/languagetool.json");
+    fn invalid_initialization_options_are_rejected() {
+        for value in [
+            serde_json::json!({ "backend": "not a backend" }),
+            serde_json::json!({ "backend": { "type": "custom", "url": 5 } }),
+            serde_json::json!({ "backend": { "type": "elsewhere" } }),
+            serde_json::json!({ "backend": { "url": "http://lt.example.test" } }),
+            serde_json::json!({ "projectConfigPath": 5 }),
+            serde_json::json!("not an object"),
+        ] {
+            assert!(
+                InitializationOptions::from_value(Some(value.clone())).is_err(),
+                "{value} should be rejected"
+            );
+        }
     }
 
     #[test]
