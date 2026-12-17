@@ -73,12 +73,6 @@ The project config file holds `ignored_words`, `disabled_rules` and
 `disabled_categories`. Its entries are merged into the matching settings. The
 code actions "Ignore word", "Disable rule" and "Disable category" write to it.
 
-### Migrating
-
-Check options in `initialization_options` (such as `language` or
-`checkOnSave`) are no longer read and the server logs a warning for them. Move
-them to `settings`.
-
 ### Zed
 
 ```json

@@ -169,10 +169,7 @@ impl InitializationOptions {
             Some(value) => {
                 let unknown = unknown_option_keys(&value);
                 if !unknown.is_empty() {
-                    log::warn!(
-                        "Ignoring unknown initialization options: {unknown:?}; check options \
-                         moved to `settings`"
-                    );
+                    log::warn!("Ignoring unknown initialization options: {unknown:?}");
                 }
                 serde_json::from_value(value).unwrap_or_else(|err| {
                     log::error!("Failed to parse initialization options, using defaults: {err}");
