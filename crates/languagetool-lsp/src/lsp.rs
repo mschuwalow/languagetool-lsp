@@ -1,8 +1,9 @@
-use crate::backend::LanguageServerBackend;
-use crate::config::ClientOptions;
+use crate::backend::{ConfigurationSupport, LanguageServerBackend};
+use crate::config::InitializationOptions;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::sync::OnceCell;
 use tower_lsp_server::Client;
 use tower_lsp_server::jsonrpc::{Error as RpcError, ErrorCode, Result as RpcResult};
@@ -11,6 +12,14 @@ use tower_lsp_server::ls_types::*;
 const COMMAND_IGNORE_WORD: &str = "languagetool.ignoreWordInWorkspace";
 const COMMAND_DISABLE_RULE: &str = "languagetool.disableRuleInWorkspace";
 const COMMAND_DISABLE_CATEGORY: &str = "languagetool.disableCategoryInWorkspace";
+
+/// How long to wait for the client to answer a request of ours (the
+/// settings pull, the registration for configuration changes) before
+/// giving up on it. A settings pull that fails keeps checks paused until
+/// the next one succeeds, so this only bounds how long the user waits for
+/// the error. The registration and the first pull run in sequence, so the
+/// first settings can arrive up to twice this late.
+const CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Error returned for requests received while the server has not (yet)
 /// completed `initialize`.
@@ -38,13 +47,21 @@ fn duplicate_initialize_error() -> RpcError {
 
 pub struct LanguageServer {
     client: Client,
+    client_request_timeout: Duration,
     backend: OnceCell<LanguageServerBackend>,
 }
 
 impl LanguageServer {
     pub fn new(client: Client) -> Self {
+        Self::with_client_request_timeout(client, CLIENT_REQUEST_TIMEOUT)
+    }
+
+    /// For tests: lets them shorten the client request timeout.
+    #[doc(hidden)]
+    pub fn with_client_request_timeout(client: Client, client_request_timeout: Duration) -> Self {
         Self {
             client,
+            client_request_timeout,
             backend: OnceCell::new(),
         }
     }
@@ -71,18 +88,26 @@ impl tower_lsp_server::LanguageServer for LanguageServer {
         if root.is_none() {
             log::warn!(
                 "Client opened no workspace folder; project config will only be used if \
-                 `languagetool.projectConfigPath` is set to an absolute path"
+                 the `projectConfigPath` initialization option is an absolute path"
             );
         }
-        let client_options = ClientOptions::from_value(params.initialization_options);
+        let configuration_support = configuration_support(&params.capabilities);
+        let init_options = InitializationOptions::from_value(params.initialization_options);
         let root_display = root
             .as_deref()
             .map(|root| root.display().to_string())
             .unwrap_or_else(|| "<no workspace folder>".to_string());
-        let backend = LanguageServerBackend::new(self.client.clone(), root, client_options).await;
+        let backend = LanguageServerBackend::new(
+            self.client.clone(),
+            root,
+            init_options,
+            configuration_support,
+            self.client_request_timeout,
+        )
+        .await;
         log::info!(
             "LanguageTool LSP initialized for {root_display} using {}",
-            backend.options().endpoint()
+            backend.endpoint()
         );
 
         if self.backend.set(backend).is_err() {
@@ -131,7 +156,7 @@ impl tower_lsp_server::LanguageServer for LanguageServer {
         let Some(backend) = self.backend_for_notification("initialized") else {
             return;
         };
-        backend.log_ready().await;
+        backend.initialized().await;
     }
 
     async fn shutdown(&self) -> RpcResult<()> {
@@ -176,13 +201,26 @@ impl tower_lsp_server::LanguageServer for LanguageServer {
         else {
             return;
         };
-        backend.with_new_config_from_settings(params.settings).await;
+        backend.did_change_configuration(params).await;
     }
 
     async fn execute_command(&self, params: ExecuteCommandParams) -> RpcResult<Option<Value>> {
         let backend = self.require_initialized()?;
         backend.handle_execute_command(params).await?;
         Ok(None)
+    }
+}
+
+fn configuration_support(capabilities: &ClientCapabilities) -> ConfigurationSupport {
+    let workspace = capabilities.workspace.as_ref();
+    ConfigurationSupport {
+        pull: workspace
+            .and_then(|workspace| workspace.configuration)
+            .unwrap_or(false),
+        did_change_dynamic_registration: workspace
+            .and_then(|workspace| workspace.did_change_configuration.as_ref())
+            .and_then(|capability| capability.dynamic_registration)
+            .unwrap_or(false),
     }
 }
 

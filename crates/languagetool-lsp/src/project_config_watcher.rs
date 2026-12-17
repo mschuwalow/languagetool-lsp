@@ -8,41 +8,24 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 /// write-temp-then-rename save pattern) into a single notification.
 const DEBOUNCE: Duration = Duration::from_millis(200);
 
-struct WatchTarget {
-    path: Option<PathBuf>,
-    revision: u64,
+pub struct ProjectConfigChanged;
+
+/// Watches `path` until the returned receiver is dropped. A `None` path
+/// (no workspace folder to anchor it to) never reports anything.
+pub fn spawn(path: Option<PathBuf>) -> UnboundedReceiver<ProjectConfigChanged> {
+    let (changed_tx, changed_rx) = unbounded_channel();
+    tokio::spawn(run(path, changed_tx));
+    changed_rx
 }
 
-pub struct ProjectConfigChanged {
-    pub revision: u64,
-}
+async fn run(path: Option<PathBuf>, changed: UnboundedSender<ProjectConfigChanged>) {
+    let Some(path) = path else {
+        // Keep the channel open so the receiver doesn't see the watcher
+        // as gone; there's just nothing to watch.
+        changed.closed().await;
+        return;
+    };
 
-pub struct ProjectConfigWatcher {
-    targets: UnboundedSender<WatchTarget>,
-    _task: tokio::task::JoinHandle<()>,
-}
-
-impl ProjectConfigWatcher {
-    pub fn spawn() -> (Self, UnboundedReceiver<ProjectConfigChanged>) {
-        let (changed_tx, changed_rx) = unbounded_channel();
-        let (targets_tx, targets_rx) = unbounded_channel();
-        let task = tokio::spawn(run(targets_rx, changed_tx));
-        let watcher = Self {
-            targets: targets_tx,
-            _task: task,
-        };
-        (watcher, changed_rx)
-    }
-
-    pub fn set_watch_target(&self, path: Option<PathBuf>, revision: u64) {
-        let _ = self.targets.send(WatchTarget { path, revision });
-    }
-}
-
-async fn run(
-    mut targets: UnboundedReceiver<WatchTarget>,
-    changed: UnboundedSender<ProjectConfigChanged>,
-) {
     let (fs_tx, mut fs_events) = unbounded_channel::<DebounceEventResult>();
     let mut debouncer = match new_debouncer(DEBOUNCE, move |result| {
         // Runs on a thread owned by `notify`, not the tokio runtime; just
@@ -55,34 +38,26 @@ async fn run(
                 "Failed to start the project config file watcher; changes made to it outside \
                  of this server's own commands won't be picked up automatically: {err}"
             );
-            // Keep draining so `set_watch_target` callers don't see a
-            // closed channel; there's just nothing to act on.
-            while targets.recv().await.is_some() {}
+            // Keep the channel open so the receiver doesn't see the
+            // watcher as gone; there's just nothing to report.
+            changed.closed().await;
             return;
         }
     };
 
-    let mut current: Option<WatchTarget> = None;
     let mut watched_dir: Option<PathBuf> = None;
+    let dir = nearest_existing_ancestor(&path).await;
+    rearm(&mut debouncer, &mut watched_dir, dir).await;
 
     loop {
         tokio::select! {
-            target = targets.recv() => {
-                let Some(target) = target else { break };
-                current = Some(target);
-                let dir = resolved_target_dir(&current).await;
-                rearm(&mut debouncer, &mut watched_dir, dir).await;
-            }
+            _ = changed.closed() => break,
             event = fs_events.recv() => {
                 match event {
                     Some(Ok(_events)) => {
-                        if let Some(target) = &current {
-                            let _ = changed.send(ProjectConfigChanged {
-                                revision: target.revision,
-                            });
-                        }
+                        let _ = changed.send(ProjectConfigChanged);
 
-                        let dir = resolved_target_dir(&current).await;
+                        let dir = nearest_existing_ancestor(&path).await;
                         rearm(&mut debouncer, &mut watched_dir, dir).await;
                     }
                     Some(Err(err)) => {
@@ -98,17 +73,12 @@ async fn run(
     }
 }
 
-async fn resolved_target_dir(current: &Option<WatchTarget>) -> Option<PathBuf> {
-    let path = current.as_ref()?.path.as_deref()?;
-    Some(nearest_existing_ancestor(path).await)
-}
-
 async fn rearm(
     debouncer: &mut Debouncer<RecommendedWatcher>,
     watched_dir: &mut Option<PathBuf>,
-    target_dir: Option<PathBuf>,
+    target_dir: PathBuf,
 ) {
-    if watched_dir.as_ref() == target_dir.as_ref() {
+    if watched_dir.as_ref() == Some(&target_dir) {
         return;
     }
 
@@ -121,9 +91,6 @@ async fn rearm(
         );
     }
 
-    let Some(target_dir) = target_dir else {
-        return;
-    };
     match debouncer
         .watcher()
         .watch(&target_dir, RecursiveMode::NonRecursive)

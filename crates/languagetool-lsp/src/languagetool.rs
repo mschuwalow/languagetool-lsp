@@ -1,4 +1,4 @@
-use crate::config::{ClientOptions, LanguageToolBackend};
+use crate::config::{LanguageToolBackend, Settings};
 use languagetool_client as api;
 use serde::Serialize;
 use std::time::Duration;
@@ -25,31 +25,37 @@ pub enum LanguageToolError {
 
 #[derive(Debug, Clone)]
 pub struct LanguageToolClient {
+    backend: LanguageToolBackend,
     client: reqwest::Client,
 }
 
 impl LanguageToolClient {
     pub fn new(backend: &LanguageToolBackend) -> Self {
         Self {
+            backend: backend.clone(),
             client: http_client(backend.timeout()),
         }
+    }
+
+    pub fn backend(&self) -> &LanguageToolBackend {
+        &self.backend
     }
 
     pub async fn check_annotated(
         &self,
         data: &AnnotatedText,
-        options: &ClientOptions,
+        settings: &Settings,
     ) -> Result<LanguageToolResponse, LanguageToolError> {
-        let endpoint = options.endpoint();
-        let api_base_url = options.api_base_url();
+        let endpoint = self.backend.endpoint();
+        let api_base_url = self.backend.api_base_url();
         log::debug!("Sending LanguageTool annotated request to {endpoint}");
-        let preferred_variants = join_parameter(&options.preferred_variants);
-        let disabled_rules = join_parameter(&options.disabled_rules);
-        let disabled_categories = join_parameter(&options.disabled_categories);
-        let enabled_rules = join_parameter(&options.enabled_rules);
-        let enabled_categories = join_parameter(&options.enabled_categories);
+        let preferred_variants = join_parameter(&settings.preferred_variants);
+        let disabled_rules = join_parameter(&settings.disabled_rules);
+        let disabled_categories = join_parameter(&settings.disabled_categories);
+        let enabled_rules = join_parameter(&settings.enabled_rules);
+        let enabled_categories = join_parameter(&settings.enabled_categories);
         let data_json = serde_json::to_string(data).expect("annotated text should serialize");
-        let mother_tongue = options
+        let mother_tongue = settings
             .mother_tongue
             .as_deref()
             .filter(|value| !value.trim().is_empty());
@@ -58,8 +64,8 @@ impl LanguageToolClient {
         let disabled_categories = none_if_empty(&disabled_categories);
         let enabled_rules = none_if_empty(&enabled_rules);
         let enabled_categories = none_if_empty(&enabled_categories);
-        let level = options.level.map(|level| level.as_str());
-        let (username, api_key) = options.backend.credentials();
+        let level = settings.level.map(|level| level.as_str());
+        let (username, api_key) = self.backend.credentials();
 
         let configuration = api::apis::configuration::Configuration {
             base_path: api_base_url,
@@ -69,7 +75,7 @@ impl LanguageToolClient {
 
         let response = api::apis::default_api::check_post(
             &configuration,
-            &options.language,
+            &settings.language,
             None,
             Some(data_json.as_str()),
             username,

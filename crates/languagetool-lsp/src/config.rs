@@ -28,7 +28,7 @@ fn default_cloud_timeout_ms() -> u64 {
     20_000
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
@@ -61,6 +61,21 @@ impl Default for LanguageToolBackend {
 }
 
 impl LanguageToolBackend {
+    pub fn base_url(&self) -> String {
+        match self {
+            LanguageToolBackend::Custom { url, .. } => url.trim().trim_end_matches('/').to_string(),
+            LanguageToolBackend::Cloud { .. } => default_cloud_url(),
+        }
+    }
+
+    pub fn api_base_url(&self) -> String {
+        format!("{}/v2", self.base_url())
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("{}/check", self.api_base_url())
+    }
+
     pub fn timeout(&self) -> Duration {
         let timeout_ms = match self {
             LanguageToolBackend::Custom { timeout_ms, .. } => *timeout_ms,
@@ -92,7 +107,7 @@ impl LanguageToolBackend {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum DiagnosticSeverityConfig {
     Error,
@@ -113,7 +128,7 @@ impl DiagnosticSeverityConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum CheckingLevel {
     Default,
@@ -129,83 +144,40 @@ impl CheckingLevel {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// Read once from `initializationOptions` and fixed for the lifetime of the
+/// server; everything that can change at runtime lives in [`Settings`].
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
-pub struct ClientOptions {
+pub struct InitializationOptions {
     pub backend: LanguageToolBackend,
-    pub language: String,
-    pub mother_tongue: Option<String>,
-    pub preferred_variants: Vec<String>,
-    pub disabled_rules: Vec<String>,
-    pub disabled_categories: Vec<String>,
-    pub enabled_rules: Vec<String>,
-    pub enabled_categories: Vec<String>,
-    pub level: Option<CheckingLevel>,
-    pub check_on_open: bool,
-    pub check_on_save: bool,
-    pub check_while_typing: bool,
-    pub debounce_ms: u64,
-    pub default_diagnostic_severity: DiagnosticSeverityConfig,
-    pub diagnostic_severity_overrides: HashMap<String, DiagnosticSeverityConfig>,
-    pub max_replacements: usize,
-    pub ignored_words: Vec<String>,
     pub project_config_path: String,
 }
 
-impl Default for ClientOptions {
+impl Default for InitializationOptions {
     fn default() -> Self {
         Self {
             backend: LanguageToolBackend::default(),
-            language: "en-US".to_string(),
-            mother_tongue: None,
-            preferred_variants: Vec::new(),
-            disabled_rules: Vec::new(),
-            disabled_categories: Vec::new(),
-            enabled_rules: Vec::new(),
-            enabled_categories: Vec::new(),
-            level: None,
-            check_on_open: true,
-            check_on_save: true,
-            check_while_typing: true,
-            debounce_ms: 750,
-            default_diagnostic_severity: DiagnosticSeverityConfig::Hint,
-            diagnostic_severity_overrides: HashMap::new(),
-            max_replacements: 8,
-            ignored_words: Vec::new(),
             project_config_path: default_project_config_path(),
         }
     }
 }
 
-impl ClientOptions {
+impl InitializationOptions {
     pub fn from_value(value: Option<Value>) -> Self {
         match value {
-            Some(value) => Self::parse_value(value).unwrap_or_else(|err| {
-                log::error!("Failed to parse initialization options, using defaults: {err}");
-                Self::default()
-            }),
+            Some(value) => {
+                let unknown = unknown_option_keys(&value);
+                if !unknown.is_empty() {
+                    log::warn!("Ignoring unknown initialization options: {unknown:?}");
+                }
+                serde_json::from_value(value).unwrap_or_else(|err| {
+                    log::error!("Failed to parse initialization options, using defaults: {err}");
+                    Self::default()
+                })
+            }
             None => Self::default(),
         }
-    }
-
-    pub fn parse_value(value: Value) -> serde_json::Result<Self> {
-        serde_json::from_value(value)
-    }
-
-    pub fn base_url(&self) -> String {
-        match &self.backend {
-            LanguageToolBackend::Custom { url, .. } => url.trim().trim_end_matches('/').to_string(),
-            LanguageToolBackend::Cloud { .. } => default_cloud_url(),
-        }
-    }
-
-    pub fn api_base_url(&self) -> String {
-        format!("{}/v2", self.base_url())
-    }
-
-    pub fn endpoint(&self) -> String {
-        format!("{}/check", self.api_base_url())
     }
 
     /// Resolves the configured `projectConfigPath` against the workspace
@@ -225,7 +197,72 @@ impl ClientOptions {
     pub fn project_config_display_path(&self) -> String {
         self.project_config_path.trim().to_string()
     }
+}
 
+fn unknown_option_keys(value: &Value) -> Vec<&str> {
+    const KNOWN: [&str; 2] = ["backend", "projectConfigPath"];
+    value
+        .as_object()
+        .map(|object| {
+            let mut keys: Vec<&str> = object
+                .keys()
+                .map(String::as_str)
+                .filter(|key| !KNOWN.contains(key))
+                .collect();
+            keys.sort_unstable();
+            keys
+        })
+        .unwrap_or_default()
+}
+
+/// Pulled from the client's `languagetool` configuration section; each pull
+/// replaces the previous settings wholesale.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct Settings {
+    pub language: String,
+    pub mother_tongue: Option<String>,
+    pub preferred_variants: Vec<String>,
+    pub disabled_rules: Vec<String>,
+    pub disabled_categories: Vec<String>,
+    pub enabled_rules: Vec<String>,
+    pub enabled_categories: Vec<String>,
+    pub level: Option<CheckingLevel>,
+    pub check_on_open: bool,
+    pub check_on_save: bool,
+    pub check_while_typing: bool,
+    pub debounce_ms: u64,
+    pub default_diagnostic_severity: DiagnosticSeverityConfig,
+    pub diagnostic_severity_overrides: HashMap<String, DiagnosticSeverityConfig>,
+    pub max_replacements: usize,
+    pub ignored_words: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: "en-US".to_string(),
+            mother_tongue: None,
+            preferred_variants: Vec::new(),
+            disabled_rules: Vec::new(),
+            disabled_categories: Vec::new(),
+            enabled_rules: Vec::new(),
+            enabled_categories: Vec::new(),
+            level: None,
+            check_on_open: true,
+            check_on_save: true,
+            check_while_typing: true,
+            debounce_ms: 750,
+            default_diagnostic_severity: DiagnosticSeverityConfig::Hint,
+            diagnostic_severity_overrides: HashMap::new(),
+            max_replacements: 8,
+            ignored_words: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
     pub fn is_ignored_word(&self, word: &str) -> bool {
         let word_lower = word.to_lowercase();
         self.ignored_words.contains(&word_lower)
@@ -272,13 +309,13 @@ impl ProjectConfig {
         text
     }
 
-    pub fn merged_options(&self, base: &ClientOptions) -> ClientOptions {
-        let mut options = base.clone();
-        options.ignored_words = merge_words(&self.ignored_words, &base.ignored_words);
-        options.disabled_rules = merge_list(&self.disabled_rules, &base.disabled_rules);
-        options.disabled_categories =
+    pub fn merged_settings(&self, base: &Settings) -> Settings {
+        let mut settings = base.clone();
+        settings.ignored_words = merge_words(&self.ignored_words, &base.ignored_words);
+        settings.disabled_rules = merge_list(&self.disabled_rules, &base.disabled_rules);
+        settings.disabled_categories =
             merge_list(&self.disabled_categories, &base.disabled_categories);
-        options
+        settings
     }
 
     pub fn add_ignored_word(&mut self, word: &str) -> bool {
@@ -306,10 +343,10 @@ impl ProjectConfig {
     }
 }
 
-fn merge_words(project: &[String], init: &[String]) -> Vec<String> {
+fn merge_words(project: &[String], settings: &[String]) -> Vec<String> {
     project
         .iter()
-        .chain(init.iter())
+        .chain(settings.iter())
         .map(|word| word.trim().to_lowercase())
         .filter(|word| !word.is_empty())
         .collect::<BTreeSet<_>>()
@@ -317,11 +354,11 @@ fn merge_words(project: &[String], init: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn merge_list(project: &[String], init: &[String]) -> Vec<String> {
+fn merge_list(project: &[String], settings: &[String]) -> Vec<String> {
     project
         .iter()
         .map(String::as_str)
-        .chain(init.iter().map(String::as_str))
+        .chain(settings.iter().map(String::as_str))
         .map(|value| value.trim().to_uppercase())
         .filter(|value| !value.is_empty())
         .collect::<BTreeSet<_>>()
@@ -344,40 +381,37 @@ mod tests {
 
     #[test]
     fn builds_api_urls_from_backend_base_url() {
-        let options = ClientOptions::default();
-        assert_eq!(options.base_url(), "http://localhost:8081");
-        assert_eq!(options.api_base_url(), "http://localhost:8081/v2");
-        assert_eq!(options.endpoint(), "http://localhost:8081/v2/check");
+        let backend = LanguageToolBackend::default();
+        assert_eq!(backend.base_url(), "http://localhost:8081");
+        assert_eq!(backend.api_base_url(), "http://localhost:8081/v2");
+        assert_eq!(backend.endpoint(), "http://localhost:8081/v2/check");
 
-        let options = ClientOptions {
-            backend: LanguageToolBackend::Cloud {
-                username: None,
-                api_key: None,
-                timeout_ms: default_cloud_timeout_ms(),
-            },
-            ..ClientOptions::default()
+        let backend = LanguageToolBackend::Cloud {
+            username: None,
+            api_key: None,
+            timeout_ms: default_cloud_timeout_ms(),
         };
-        assert_eq!(options.base_url(), "https://api.languagetool.org");
-        assert_eq!(options.api_base_url(), "https://api.languagetool.org/v2");
-        assert_eq!(options.endpoint(), "https://api.languagetool.org/v2/check");
+        assert_eq!(backend.base_url(), "https://api.languagetool.org");
+        assert_eq!(backend.api_base_url(), "https://api.languagetool.org/v2");
+        assert_eq!(backend.endpoint(), "https://api.languagetool.org/v2/check");
     }
 
     #[test]
     fn backend_timeouts_default_per_variant_and_are_configurable() {
-        let options = ClientOptions::default();
+        let options = InitializationOptions::default();
         assert_eq!(options.backend.timeout(), Duration::from_millis(10_000));
 
-        let options = ClientOptions {
+        let options = InitializationOptions {
             backend: LanguageToolBackend::Cloud {
                 username: None,
                 api_key: None,
                 timeout_ms: default_cloud_timeout_ms(),
             },
-            ..ClientOptions::default()
+            ..InitializationOptions::default()
         };
         assert_eq!(options.backend.timeout(), Duration::from_millis(20_000));
 
-        let options = ClientOptions::from_value(Some(serde_json::json!({
+        let options = InitializationOptions::from_value(Some(serde_json::json!({
             "backend": { "type": "custom", "timeoutMs": 5_000 }
         })));
         assert_eq!(options.backend.timeout(), Duration::from_millis(5_000));
@@ -410,16 +444,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_camel_case_options() {
-        let options = ClientOptions::from_value(Some(serde_json::json!({
+    fn parses_camel_case_initialization_options() {
+        let options = InitializationOptions::from_value(Some(serde_json::json!({
             "backend": { "type": "cloud", "username": "user", "apiKey": "key" },
-            "enabledRules": ["WHITESPACE_RULE"],
-            "enabledCategories": ["TYPOGRAPHY"],
-            "preferredVariants": ["en-US"],
-            "level": "picky",
-            "checkOnSave": false,
-            "projectConfigPath": ".config/languagetool/project.json",
-            "defaultDiagnosticSeverity": "warning"
+            "projectConfigPath": ".config/languagetool/project.json"
         })));
         assert_eq!(
             options.backend,
@@ -429,31 +457,95 @@ mod tests {
                 timeout_ms: default_cloud_timeout_ms(),
             }
         );
-        assert_eq!(options.base_url(), default_cloud_url());
-        assert_eq!(options.enabled_rules, vec!["WHITESPACE_RULE"]);
-        assert_eq!(options.enabled_categories, vec!["TYPOGRAPHY"]);
-        assert_eq!(options.preferred_variants, vec!["en-US"]);
-        assert_eq!(options.level, Some(CheckingLevel::Picky));
-        assert!(!options.check_on_save);
+        assert_eq!(options.backend.base_url(), default_cloud_url());
         assert_eq!(
             options.project_config_path,
             ".config/languagetool/project.json"
         );
+    }
+
+    #[test]
+    fn initialization_options_ignore_settings_keys() {
+        let options = InitializationOptions::from_value(Some(serde_json::json!({
+            "backend": { "type": "custom", "url": "https://lt.example.test" },
+            "language": "de-DE",
+            "checkOnSave": false
+        })));
+        assert_eq!(options.backend.base_url(), "https://lt.example.test");
+        assert_eq!(options.project_config_path, ".zed/languagetool.json");
+    }
+
+    #[test]
+    fn reports_unknown_initialization_option_keys() {
+        let value = serde_json::json!({
+            "backend": { "type": "custom" },
+            "projectConfigPath": "x.json",
+            "language": "de-DE",
+            "checkOnSave": false
+        });
+        assert_eq!(unknown_option_keys(&value), ["checkOnSave", "language"]);
+        assert!(unknown_option_keys(&serde_json::json!({ "backend": {} })).is_empty());
+        assert!(unknown_option_keys(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn invalid_initialization_options_fall_back_to_defaults() {
+        let options = InitializationOptions::from_value(Some(serde_json::json!({
+            "backend": "not a backend"
+        })));
+        assert_eq!(options.backend, LanguageToolBackend::default());
+        assert_eq!(options.project_config_path, ".zed/languagetool.json");
+    }
+
+    #[test]
+    fn parses_camel_case_settings() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "enabledRules": ["WHITESPACE_RULE"],
+            "enabledCategories": ["TYPOGRAPHY"],
+            "preferredVariants": ["en-US"],
+            "level": "picky",
+            "checkOnSave": false,
+            "defaultDiagnosticSeverity": "warning"
+        }))
+        .unwrap();
+        assert_eq!(settings.enabled_rules, vec!["WHITESPACE_RULE"]);
+        assert_eq!(settings.enabled_categories, vec!["TYPOGRAPHY"]);
+        assert_eq!(settings.preferred_variants, vec!["en-US"]);
+        assert_eq!(settings.level, Some(CheckingLevel::Picky));
+        assert!(!settings.check_on_save);
         assert_eq!(
-            options.default_diagnostic_severity,
+            settings.default_diagnostic_severity,
             DiagnosticSeverityConfig::Warning
         );
     }
 
     #[test]
+    fn settings_ignore_initialization_option_keys() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "backend": { "type": "cloud" },
+            "projectConfigPath": ".idea/languagetool.json",
+            "language": "de-DE"
+        }))
+        .unwrap();
+        assert_eq!(
+            settings,
+            Settings {
+                language: "de-DE".to_string(),
+                ..Settings::default()
+            }
+        );
+    }
+
+    #[test]
     fn parses_diagnostic_severity_overrides() {
-        let options = ClientOptions::from_value(Some(serde_json::json!({
+        let settings: Settings = serde_json::from_value(serde_json::json!({
             "diagnosticSeverityOverrides": {
                 "MORFOLOGIK_RULE": "warning"
             }
-        })));
+        }))
+        .unwrap();
         assert_eq!(
-            options.diagnostic_severity_overrides,
+            settings.diagnostic_severity_overrides,
             HashMap::from([(
                 "MORFOLOGIK_RULE".to_string(),
                 DiagnosticSeverityConfig::Warning
@@ -462,56 +554,15 @@ mod tests {
     }
 
     #[test]
-    fn from_value_ignores_previous_options_dropped_settings_revert_to_default() {
-        // `workspace/didChangeConfiguration` settings are parsed as a full
-        // replacement, not merged with whatever was active before. This
-        // matters specifically when a user *drops* a setting from their
-        // config: the expectation is that it reverts to the server
-        // default, not that a stale value from an earlier config lingers.
-        let first = ClientOptions::from_value(Some(serde_json::json!({
-            "backend": {
-                "type": "custom",
-                "url": "https://old.example.test",
-                "timeoutMs": 5_000
-            },
-            "language": "de-DE",
-            "debounceMs": 100,
-            "checkOnSave": false
-        })));
-        assert_eq!(first.language, "de-DE");
-        assert_eq!(first.debounce_ms, 100);
-        assert!(!first.check_on_save);
-
-        // A later config drops `language`/`checkOnSave`/`backend.url`
-        // entirely (e.g. the user removed those lines) and switches
-        // backends without specifying `timeoutMs`.
-        let second = ClientOptions::from_value(Some(serde_json::json!({
-            "backend": { "type": "cloud" },
-            "debounceMs": 200
-        })));
-        assert_eq!(
-            second.backend,
-            LanguageToolBackend::Cloud {
-                username: None,
-                api_key: None,
-                timeout_ms: default_cloud_timeout_ms(),
-            },
-            "switching backends without a `timeoutMs` should use `Cloud`'s \
-             own default, not `Custom`'s leftover value"
-        );
-        assert_eq!(second.debounce_ms, 200);
-        assert_eq!(
-            second.language,
-            ClientOptions::default().language,
-            "a dropped setting should revert to the default, not `first`'s value"
-        );
-        assert!(second.check_on_save);
+    fn empty_settings_are_the_defaults() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(settings, Settings::default());
     }
 
     #[test]
     fn resolves_project_config_paths() {
         let root = Path::new("/tmp/workspace");
-        let options = ClientOptions::default();
+        let options = InitializationOptions::default();
         assert_eq!(
             options.resolved_project_config_path(Some(root)),
             Some(PathBuf::from("/tmp/workspace/.zed/languagetool.json"))
@@ -521,7 +572,7 @@ mod tests {
             ".zed/languagetool.json"
         );
 
-        let options = ClientOptions {
+        let options = InitializationOptions {
             project_config_path: ".idea/languagetool.json".to_string(),
             ..Default::default()
         };
@@ -530,7 +581,7 @@ mod tests {
             Some(PathBuf::from("/tmp/workspace/.idea/languagetool.json"))
         );
 
-        let options = ClientOptions {
+        let options = InitializationOptions {
             project_config_path: "/tmp/languagetool.json".to_string(),
             ..Default::default()
         };
@@ -542,13 +593,13 @@ mod tests {
 
     #[test]
     fn resolved_project_config_path_without_root_requires_an_absolute_path() {
-        let options = ClientOptions {
+        let options = InitializationOptions {
             project_config_path: ".zed/languagetool.json".to_string(),
             ..Default::default()
         };
         assert_eq!(options.resolved_project_config_path(None), None);
 
-        let options = ClientOptions {
+        let options = InitializationOptions {
             project_config_path: "/tmp/languagetool.json".to_string(),
             ..Default::default()
         };
@@ -559,23 +610,23 @@ mod tests {
     }
 
     #[test]
-    fn project_config_merges_with_initialization_options() {
+    fn project_config_merges_with_settings() {
         let project = ProjectConfig {
             ignored_words: vec!["Zed".to_string()],
             disabled_rules: vec!["foo_rule".to_string()],
             disabled_categories: vec!["style".to_string()],
         };
-        let base = ClientOptions {
+        let base = Settings {
             ignored_words: vec!["LanguageTool".to_string()],
             disabled_rules: vec!["bar_rule".to_string()],
             disabled_categories: vec!["grammar".to_string()],
             ..Default::default()
         };
 
-        let options = project.merged_options(&base);
-        assert_eq!(options.ignored_words, vec!["languagetool", "zed"]);
-        assert_eq!(options.disabled_rules, vec!["BAR_RULE", "FOO_RULE"]);
-        assert_eq!(options.disabled_categories, vec!["GRAMMAR", "STYLE"]);
+        let settings = project.merged_settings(&base);
+        assert_eq!(settings.ignored_words, vec!["languagetool", "zed"]);
+        assert_eq!(settings.disabled_rules, vec!["BAR_RULE", "FOO_RULE"]);
+        assert_eq!(settings.disabled_categories, vec!["GRAMMAR", "STYLE"]);
     }
 
     #[test]
