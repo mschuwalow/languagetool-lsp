@@ -1118,6 +1118,7 @@ dependencies = [
 name = "languagetool-client"
 version = "0.3.0"
 dependencies = [
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",
