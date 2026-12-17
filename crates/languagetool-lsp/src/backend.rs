@@ -7,9 +7,10 @@ use crate::runtime_config::RuntimeConfig;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
+use tokio::task::JoinHandle;
 use tower_lsp_server::Client;
 use tower_lsp_server::jsonrpc::{Error as RpcError, Result as RpcResult};
 use tower_lsp_server::ls_types::*;
@@ -36,10 +37,10 @@ pub struct LanguageServerBackend {
     init_options: InitializationOptions,
     language_tool: Arc<LanguageToolClient>,
     configuration_support: ConfigurationSupport,
-    client_request_timeout: Duration,
     config: watch::Receiver<Arc<RuntimeConfig>>,
     config_actor: ConfigActorHandle,
-    settings_puller: SettingsPuller,
+    settings: Arc<SettingsRefresher>,
+    settings_task: OnceLock<AbortOnDrop>,
     documents: Mutex<HashMap<String, DocumentActorHandle>>,
 }
 
@@ -54,21 +55,21 @@ impl LanguageServerBackend {
         let (config_actor, config) =
             config_actor::spawn(root, &init_options, !configuration_support.pull).await;
         let language_tool = Arc::new(LanguageToolClient::new(&init_options.backend));
-        let settings_puller = SettingsPuller {
+        let settings = Arc::new(SettingsRefresher {
             client: client.clone(),
             config_actor: config_actor.clone(),
-            lock: Arc::new(Mutex::new(())),
             timeout: client_request_timeout,
-        };
+            changed: Notify::new(),
+        });
         Self {
             client,
             init_options,
             language_tool,
             configuration_support,
-            client_request_timeout,
             config,
             config_actor,
-            settings_puller,
+            settings,
+            settings_task: OnceLock::new(),
             documents: Mutex::new(HashMap::new()),
         }
     }
@@ -87,32 +88,34 @@ impl LanguageServerBackend {
             )
             .await;
 
+        let support = self.configuration_support;
+        if !support.pull && !support.did_change_dynamic_registration {
+            return;
+        }
         // Requests to the client are awaited on their own task so this
         // handler never waits on the client's reply.
-        let client = self.client.clone();
-        let support = self.configuration_support;
-        let timeout = self.client_request_timeout;
-        let puller = self.settings_puller.clone();
-        tokio::spawn(async move {
-            if support.did_change_dynamic_registration {
-                register_for_configuration_changes(&client, timeout).await;
-            }
-            if support.pull {
-                puller.pull().await;
-            }
+        let mut started = false;
+        self.settings_task.get_or_init(|| {
+            started = true;
+            let settings = Arc::clone(&self.settings);
+            AbortOnDrop(tokio::spawn(async move { settings.run(support).await }))
         });
+        if !started {
+            let message = "Ignoring repeated `initialized`; the settings task is already running";
+            log::warn!("{message}");
+            self.client.log_message(MessageType::WARNING, message).await;
+        }
     }
 
     pub async fn did_change_configuration(&self, params: DidChangeConfigurationParams) {
         if self.configuration_support.pull {
-            let puller = self.settings_puller.clone();
-            tokio::spawn(async move { puller.pull().await });
+            self.settings.changed.notify_one();
             return;
         }
 
         match params.settings.get(SETTINGS_SECTION) {
             Some(settings) if !settings.is_null() => {
-                self.settings_puller.apply(settings.clone()).await;
+                self.settings.apply(settings.clone(), Update::Later).await;
             }
             _ => log::debug!("Ignoring configuration change without `{SETTINGS_SECTION}` settings"),
         }
@@ -258,41 +261,75 @@ impl LanguageServerBackend {
     }
 }
 
-/// Fetches settings from the client and hands them to the config actor.
-/// Pulls are serialized through `lock`, so a slow response can't be
-/// applied over the result of a pull that started after it.
-#[derive(Clone)]
-struct SettingsPuller {
-    client: Client,
-    config_actor: ConfigActorHandle,
-    lock: Arc<Mutex<()>>,
-    timeout: Duration,
+/// Aborts the task when dropped, which `JoinHandle` doesn't do on its own.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
-impl SettingsPuller {
-    async fn pull(&self) {
-        let _serialized = self.lock.lock().await;
+/// Whether settings are the first ones the server gets or a later update.
+#[derive(Clone, Copy)]
+enum Update {
+    Initial,
+    Later,
+}
+
+/// Fetches settings from the client and hands them to the config actor.
+/// [`Self::run`] is the only place that pulls, one pull at a time, so a
+/// slow response can't be applied over the result of a pull that started
+/// after it.
+struct SettingsRefresher {
+    client: Client,
+    config_actor: ConfigActorHandle,
+    timeout: Duration,
+    /// Holds at most one permit, so any number of changes during a pull
+    /// result in a single follow-up pull.
+    changed: Notify,
+}
+
+impl SettingsRefresher {
+    async fn run(&self, support: ConfigurationSupport) {
+        if support.did_change_dynamic_registration {
+            register_for_configuration_changes(&self.client, self.timeout).await;
+        }
+        if !support.pull {
+            return;
+        }
+        self.pull(Update::Initial).await;
+        loop {
+            self.changed.notified().await;
+            self.pull(Update::Later).await;
+        }
+    }
+
+    async fn pull(&self, update: Update) {
         let items = vec![ConfigurationItem {
             scope_uri: None,
             section: Some(SETTINGS_SECTION.to_string()),
         }];
         match tokio::time::timeout(self.timeout, self.client.configuration(items)).await {
             Ok(Ok(values)) => match values.into_iter().next() {
-                Some(settings) => self.apply(settings).await,
+                Some(settings) => self.apply(settings, update).await,
                 None => {
-                    self.keep_previous("the client returned no configuration for it".to_string())
-                        .await
+                    self.keep_previous(
+                        "the client returned no configuration for it".to_string(),
+                        update,
+                    )
+                    .await
                 }
             },
             Ok(Err(err)) => {
-                self.keep_previous(format!("fetching it from the client failed: {err}"))
+                self.keep_previous(format!("fetching it from the client failed: {err}"), update)
                     .await
             }
             Err(_) => {
-                self.keep_previous(format!(
-                    "the client didn't answer within {:?}",
-                    self.timeout
-                ))
+                self.keep_previous(
+                    format!("the client didn't answer within {:?}", self.timeout),
+                    update,
+                )
                 .await
             }
         }
@@ -300,7 +337,7 @@ impl SettingsPuller {
 
     /// `null` is how clients say "nothing configured", which is a full
     /// answer like any other and so resets to the defaults.
-    async fn apply(&self, settings: Value) {
+    async fn apply(&self, settings: Value, update: Update) {
         if settings.is_null() {
             self.config_actor.apply_settings(Settings::default());
             return;
@@ -312,14 +349,20 @@ impl SettingsPuller {
                 self.config_actor.apply_settings(settings);
             }
             Err(err) => {
-                self.keep_previous(format!("it is invalid: {err}")).await;
+                self.keep_previous(format!("it is invalid: {err}"), update)
+                    .await;
             }
         }
     }
 
-    async fn keep_previous(&self, reason: String) {
-        let message =
-            format!("Ignoring LanguageTool settings; keeping previous settings: {reason}");
+    async fn keep_previous(&self, reason: String, update: Update) {
+        let previous = match update {
+            Update::Initial => " (the defaults, until the next configuration change)",
+            Update::Later => "",
+        };
+        let message = format!(
+            "Ignoring LanguageTool settings; keeping previous settings{previous}: {reason}"
+        );
         log::error!("{message}");
         self.client.log_message(MessageType::ERROR, message).await;
         self.config_actor.mark_settings_ready();

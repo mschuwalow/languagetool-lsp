@@ -82,6 +82,15 @@ impl TestContext {
         }
     }
 
+    /// Like [`TestContext::new_push_only`], but the client lets the server
+    /// register for `didChangeConfiguration`.
+    fn new_push_only_with_dynamic_registration() -> Self {
+        Self {
+            supports_dynamic_registration: true,
+            ..Self::new_push_only()
+        }
+    }
+
     /// Replaces what the client answers to later `workspace/configuration`
     /// requests; it doesn't notify the server.
     fn set_settings(&mut self, settings: Value) {
@@ -1145,6 +1154,8 @@ async fn failing_configuration_request_does_not_block_checks() {
     let mut ctx = TestContext::new();
     ctx.fail_configuration = true;
     ctx.initialize_with_options(custom_backend(&server)).await;
+    ctx.wait_log_message("until the next configuration change")
+        .await;
     let uri = ctx.doc_uri("document.txt");
 
     open_and_wait_for_diagnostics(&mut ctx, &uri).await;
@@ -1228,6 +1239,71 @@ async fn configuration_pulls_are_serialized() {
     }
     assert_eq!(de.calls(), 1);
     assert!(en.calls() <= 1);
+}
+
+#[tokio::test]
+async fn configuration_change_bursts_are_merged_into_one_pull() {
+    let server = MockServer::start();
+    let en = mock_check(&server, "en-US", TSET_MATCH_RESPONSE);
+    let de = mock_check(&server, "de-DE", NO_MATCHES_RESPONSE);
+    let mut ctx = TestContext::new();
+    ctx.hold_configuration = true;
+    ctx.initialize_with_options(custom_backend(&server)).await;
+    ctx.wait_server_requests("workspace/configuration", 1).await;
+
+    ctx.set_settings(settings_with(json!({ "language": "de-DE" })));
+    for _ in 0..5 {
+        ctx.notify(
+            "workspace/didChangeConfiguration",
+            json!({ "settings": {} }),
+        )
+        .await;
+    }
+    let uri = ctx.doc_uri("document.txt");
+    request_code_actions(&mut ctx, &uri).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    request_code_actions(&mut ctx, &uri).await;
+    assert_eq!(ctx.server_requests_for("workspace/configuration").len(), 1);
+
+    ctx.release_configuration_replies().await;
+    ctx.wait_server_requests("workspace/configuration", 2).await;
+    request_code_actions(&mut ctx, &uri).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    request_code_actions(&mut ctx, &uri).await;
+    assert_eq!(
+        ctx.server_requests_for("workspace/configuration").len(),
+        2,
+        "the burst should cause a single follow-up pull"
+    );
+
+    ctx.open_document(&uri, "plaintext", "This are a tset.")
+        .await;
+    let params = ctx
+        .wait_notification("textDocument/publishDiagnostics")
+        .await;
+    assert_eq!(params["diagnostics"], json!([]));
+    assert_eq!((en.calls(), de.calls()), (0, 1));
+}
+
+#[tokio::test]
+async fn repeated_initialized_does_not_start_another_refresher() {
+    let mut ctx = TestContext::new();
+    ctx.initialize().await;
+    ctx.wait_server_requests("workspace/configuration", 1).await;
+
+    ctx.notify("initialized", json!({})).await;
+    ctx.wait_log_message("Ignoring repeated `initialized`")
+        .await;
+    let uri = ctx.doc_uri("document.txt");
+    request_code_actions(&mut ctx, &uri).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    request_code_actions(&mut ctx, &uri).await;
+
+    assert_eq!(ctx.server_requests_for("workspace/configuration").len(), 1);
+    assert_eq!(
+        ctx.server_requests_for("client/registerCapability").len(),
+        1
+    );
 }
 
 /// `backend` and `projectConfigPath` come from `initializationOptions`
@@ -1411,6 +1487,28 @@ async fn configuration_changes_are_registered_before_the_first_pull() {
     let registration = &ctx.server_requests[0]["params"]["registrations"][0];
     assert_eq!(registration["id"], "languagetool-config");
     assert_eq!(registration["method"], "workspace/didChangeConfiguration");
+}
+
+#[tokio::test]
+async fn push_only_client_with_dynamic_registration_is_registered_without_pulling() {
+    let mut ctx = TestContext::new_push_only_with_dynamic_registration();
+    ctx.initialize().await;
+
+    ctx.wait_server_requests("client/registerCapability", 1)
+        .await;
+    let uri = ctx.doc_uri("document.txt");
+    request_code_actions(&mut ctx, &uri).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    request_code_actions(&mut ctx, &uri).await;
+
+    assert_eq!(
+        ctx.server_requests_for("client/registerCapability").len(),
+        1
+    );
+    assert!(
+        ctx.server_requests_for("workspace/configuration")
+            .is_empty()
+    );
 }
 
 #[tokio::test]

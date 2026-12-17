@@ -16,7 +16,8 @@ const COMMAND_DISABLE_CATEGORY: &str = "languagetool.disableCategoryInWorkspace"
 /// How long to wait for the client to answer a request of ours (the
 /// settings pull, the registration for configuration changes) before
 /// carrying on without it, so a client that never answers can't stall
-/// checking.
+/// checking. The registration and the first pull run in sequence, so the
+/// first settings can arrive up to twice this late.
 const CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Error returned for requests received while the server has not (yet)
@@ -54,6 +55,8 @@ impl LanguageServer {
         Self::with_client_request_timeout(client, CLIENT_REQUEST_TIMEOUT)
     }
 
+    /// For tests: lets them shorten the client request timeout.
+    #[doc(hidden)]
     pub fn with_client_request_timeout(client: Client, client_request_timeout: Duration) -> Self {
         Self {
             client,
